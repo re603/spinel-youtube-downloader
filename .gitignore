@@ -34,7 +34,7 @@ cookies*
 
 # Logs, screenshots, scratch
 *.log
-screenshots/
+/screenshots/
 scratch/
 
 # Editor / OS / assistant-local
