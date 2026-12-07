@@ -883,3 +883,9 @@ input.switch {
     min-height: 99px;
   }
 }
+
+/* Playlist card only: the link sits 2px higher than on a single video
+   (asked for by eye; the single-video position must stay as it is). */
+.playlist .thumb-save {
+  top: -3px;
+}
