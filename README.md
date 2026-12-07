@@ -104,7 +104,3 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 The app is written to `src-tauri\target\release\youtube-downloader.exe` and the installer to `src-tauri\target\release\bundle\nsis\`. Add `-NoBundle` to skip the installer.
 
 The app is built with [Tauri 2](https://tauri.app/) (Rust) and [Solid](https://www.solidjs.com/) (TypeScript).
-
-## A note on use
-
-Download only videos you have the right to download, such as your own uploads or content whose licence allows it, and follow YouTube's terms of service.
