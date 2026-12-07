@@ -825,43 +825,52 @@ input.switch {
   height: 15px;
 }
 
-/* In a narrow window the thumbnail button keeps only its icon, so the row still fits. */
-@media (max-width: 640px) {
-  .thumb-save span {
-    display: none;
-  }
-
-  .thumb-save {
-    padding: 7px 9px;
-  }
+/* Single-video card: picture, then what the video is and how to save it,
+   then the two buttons one above the other. Everything fits within the
+   picture's height. */
+.preview .thumb {
+  width: 208px;
+  aspect-ratio: auto;
+  min-height: 117px;
+  align-self: stretch;
 }
 
-/* Single-video card: the picture and what the video is on top; the choices
-   and the two buttons in one row underneath, across the whole card. */
 .preview .info {
   align-self: stretch;
 }
 
 .preview .actions {
   margin-top: auto;
-  padding-top: 8px;
+  padding-top: 6px;
 }
 
-.card-foot {
+.side-actions {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  border-top: 1px solid var(--line);
-  padding-top: 12px;
-}
-
-.card-foot .toggles {
-  margin-top: 0;
-  flex: 1;
-}
-
-.foot-actions {
-  display: flex;
-  gap: 10px;
+  flex-direction: column-reverse;
+  justify-content: center;
+  align-self: stretch;
+  gap: 8px;
   flex: none;
+}
+
+.side-actions button {
+  justify-content: center;
+}
+
+/* In a narrow window the buttons go under the picture, side by side. */
+@media (max-width: 720px) {
+  .preview-row {
+    flex-wrap: wrap;
+  }
+
+  .preview .thumb {
+    width: 176px;
+    min-height: 99px;
+  }
+
+  .side-actions {
+    flex-direction: row;
+    justify-content: flex-end;
+    flex: 1 0 100%;
+  }
 }

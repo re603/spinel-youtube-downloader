@@ -723,34 +723,34 @@ export default function App() {
                   </Match>
                 </Switch>
               </div>
-            </div>
+              <Show when={p().analysis}>
+                <Toggles />
+              </Show>
             </div>
             <Show when={p().analysis}>
-              <div class="card-foot">
-                <Toggles />
-                <div class="foot-actions">
-                  <button
-                    class="thumb-save"
-                    classList={{ problem: p().thumb.state === "failed" }}
-                    title={
-                      p().thumb.state === "saved"
-                        ? "Shows the saved picture in its folder"
-                        : p().thumb.state === "failed"
-                          ? (p().thumb as { message: string }).message
-                          : "Saves only the thumbnail picture as a JPG, without the video"
-                    }
-                    disabled={p().thumb.state === "saving"}
-                    onClick={saveThumbnail}
-                  >
-                    <Icon name={p().thumb.state === "saved" ? "folder" : "image"} />
-                    <span>{{ idle: "Save thumbnail", saving: "Saving…", saved: "Saved", failed: "Try again" }[p().thumb.state]}</span>
-                  </button>
-                  <button class="primary" onClick={startDownload} disabled={settings.audio_only && !audioOffer()}>
-                    <Icon name="download" /> Download
-                  </button>
-                </div>
+              <div class="side-actions">
+              <button
+                class="thumb-save"
+                classList={{ problem: p().thumb.state === "failed" }}
+                title={
+                  p().thumb.state === "saved"
+                    ? "Shows the saved picture in its folder"
+                    : p().thumb.state === "failed"
+                      ? (p().thumb as { message: string }).message
+                      : "Saves only the thumbnail picture as a JPG, without the video"
+                }
+                disabled={p().thumb.state === "saving"}
+                onClick={saveThumbnail}
+              >
+                <Icon name={p().thumb.state === "saved" ? "folder" : "image"} />
+                <span>{{ idle: "Save thumbnail", saving: "Saving…", saved: "Saved", failed: "Try again" }[p().thumb.state]}</span>
+              </button>
+              <button class="primary" onClick={startDownload} disabled={settings.audio_only && !audioOffer()}>
+                <Icon name="download" /> Download
+              </button>
               </div>
             </Show>
+            </div>
             <EditorHelp />
           </section>
         )}
