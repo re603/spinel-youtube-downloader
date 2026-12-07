@@ -848,8 +848,9 @@ input.switch {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
+  align-items: flex-end;
   align-self: stretch;
-  gap: 8px;
+  gap: 6px;
   flex: none;
 }
 
@@ -870,6 +871,7 @@ input.switch {
 
   .side-actions {
     flex-direction: row;
+    align-items: center;
     justify-content: flex-end;
     flex: 1 0 100%;
   }

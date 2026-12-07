@@ -730,7 +730,7 @@ export default function App() {
             <Show when={p().analysis}>
               <div class="side-actions">
               <button
-                class="thumb-save"
+                class="ghost thumb-save"
                 classList={{ problem: p().thumb.state === "failed" }}
                 title={
                   p().thumb.state === "saved"
