@@ -97,7 +97,8 @@ export const api = {
   download: (request: Request) => invoke<{ path: string; size: number }>("download", { request }),
   cancel: (job: string) => invoke<void>("cancel_download", { job }),
   /** Saves only the thumbnail picture; resolves to the file's path. */
-  saveThumbnail: (id: string, title: string) => invoke<string>("save_thumbnail", { id, title }),
+  saveThumbnail: (id: string, title: string, folder?: string) =>
+    invoke<string>("save_thumbnail", { id, title, folder: folder ?? null }),
   showFile: (path: string) => invoke<void>("show_file", { path }),
   openFile: (path: string) => invoke<void>("open_file", { path }),
   onSetup: on<SetupProgress>("setup-progress"),

@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { getName } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -98,7 +98,12 @@ export default function App() {
   const [signedIn, setSignedIn] = createSignal(false);
   const [account, setAccount] = createSignal<Account | null>(null);
   const [editorHelp, setEditorHelp] = createSignal(false);
-  const [showAll, setShowAll] = createSignal(false);
+  /** Saving the thumbnails of a playlist's selected videos. */
+  const [listThumbs, setListThumbs] = createSignal<
+    | { state: "idle" }
+    | { state: "saving"; done: number; total: number }
+    | { state: "saved"; saved: number; total: number; path: string | null; message: string }
+  >({ state: "idle" });
   const [settings, setSettings] = createStore<Settings>({ ...DEFAULT_SETTINGS });
   const [settingsLoaded, setSettingsLoaded] = createSignal(false);
   const [showSettings, setShowSettings] = createSignal(false);
@@ -369,7 +374,6 @@ export default function App() {
     const url = playlistUrl(id);
     setPreview(null);
     if (list()?.url === url) return;
-    setShowAll(false);
     setList({ url, data: null, picked: {}, error: null, needsSignIn: false });
     if (ready()) loadPlaylist(url);
   }
@@ -393,6 +397,54 @@ export default function App() {
     const l = list();
     return l?.data ? l.data.entries.filter((e) => l.picked[e.id]).length : 0;
   });
+
+  // A changed selection makes the link offer saving again.
+  createEffect(() => {
+    pickedCount();
+    list()?.url;
+    if (untrack(listThumbs).state !== "saving") setListThumbs({ state: "idle" });
+  });
+
+  /** Saves the thumbnails of the selected videos into the playlist's folder, a few at a time. */
+  async function saveListThumbnails() {
+    const l = list();
+    const now = listThumbs();
+    if (!l?.data || now.state === "saving") return;
+    if (now.state === "saved" && now.path) return void api.showFile(now.path);
+    const todo = l.data.entries.filter((e) => l.picked[e.id]);
+    if (!todo.length) return;
+    const folder = l.data.title;
+    const total = todo.length;
+    let done = 0;
+    let saved = 0;
+    let path: string | null = null;
+    let message = "";
+    setListThumbs({ state: "saving", done, total });
+    const worker = async () => {
+      for (let e = todo.shift(); e; e = todo.shift()) {
+        try {
+          path = await api.saveThumbnail(e.id, e.title, folder);
+          saved++;
+        } catch (err) {
+          message = String(err);
+        }
+        setListThumbs({ state: "saving", done: ++done, total });
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    setListThumbs({ state: "saved", saved, total, path, message });
+  }
+
+  const listThumbsLabel = () => {
+    const s = listThumbs();
+    const n = pickedCount();
+    if (s.state === "saving") return `Saving thumbnails · ${s.done} of ${s.total}…`;
+    if (s.state === "saved") {
+      if (!s.saved) return "Could not save · try again";
+      return (s.saved === s.total ? `Saved ${s.saved}` : `Saved ${s.saved} of ${s.total}`) + " · show in folder";
+    }
+    return n === 1 ? "Save thumbnail" : `Save ${n} thumbnails`;
+  };
 
   const togglePick = (id: string) => setList((l) => l && { ...l, picked: { ...l.picked, [id]: !l.picked[id] } });
   const pickAll = (value: boolean) =>
@@ -795,10 +847,29 @@ export default function App() {
                     <Icon name="download" /> Download {pickedCount()}
                   </button>
                 </div>
-                <Toggles />
+                <div class="options-row">
+                  <Toggles />
+                  <Show when={pickedCount() > 0}>
+                    <a
+                      class="textlink thumb-save"
+                      classList={{
+                        busy: listThumbs().state === "saving",
+                        problem: listThumbs().state === "saved" && !(listThumbs() as { saved: number }).saved,
+                      }}
+                      title={
+                        listThumbs().state === "saved"
+                          ? (listThumbs() as { message: string }).message || "Shows the saved pictures in their folder"
+                          : "Saves only the thumbnail pictures of the selected videos as JPGs, without the videos"
+                      }
+                      onClick={saveListThumbnails}
+                    >
+                      {listThumbsLabel()}
+                    </a>
+                  </Show>
+                </div>
                 <EditorHelp />
                 <div class="entries">
-                  <For each={showAll() ? l().data!.entries : l().data!.entries.slice(0, 10)}>
+                  <For each={l().data!.entries}>
                     {(e, i) => (
                       <label class="entry">
                         <input type="checkbox" checked={!!l().picked[e.id]} onChange={() => togglePick(e.id)} />
@@ -808,11 +879,6 @@ export default function App() {
                       </label>
                     )}
                   </For>
-                  <Show when={!showAll() && l().data!.entries.length > 10}>
-                    <a class="textlink more" onClick={() => setShowAll(true)}>
-                      Show all {l().data!.entries.length} videos
-                    </a>
-                  </Show>
                 </div>
               </Match>
               <Match when={true}>

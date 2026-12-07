@@ -581,10 +581,19 @@ button:disabled {
   margin-top: 0;
 }
 
+/* The list scrolls inside the card, about ten videos high, so the downloads
+   under the card stay close. */
 .entries {
   border-top: 1px solid var(--line);
   margin: 0 -14px -14px;
   padding: 6px 8px;
+  max-height: 312px;
+  overflow-y: auto;
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.playlist .options-row {
+  margin-top: 0;
 }
 
 .entry {
