@@ -78,9 +78,13 @@ The button at the top right opens the settings.
 
 ## Signing in to YouTube
 
-You do not need an account for most videos. YouTube asks for one in a few cases, such as age-restricted or members-only videos, or when it wants to confirm you are not a bot. The app then shows a **Sign in to YouTube** button.
+You do not need an account for most videos. YouTube asks for one in a few cases, such as age-restricted or members-only videos, or when it wants to confirm you are not a bot. The app then shows a **Sign in to YouTube** button, and the video loads by itself once you are signed in. You can also sign in beforehand, in settings.
 
-Signing in happens on Google's own page, in a separate window; the app never sees your password. It keeps only the resulting session, encrypted, on your computer. You can sign out in settings at any time, which deletes it.
+Signing in happens on Google's own page, in a separate window; the app never sees your password. It keeps only the resulting session, encrypted, on your computer.
+
+![Settings while signed in, showing the account and a Sign out button](docs/screenshots/signed-in.png)
+
+While you are signed in, your name and picture are shown at the top of the window and in settings. **Sign out** in settings deletes the saved session.
 
 Downloading a lot while signed in can get an account flagged by YouTube. If you download often, a second account is the safer choice.
 
