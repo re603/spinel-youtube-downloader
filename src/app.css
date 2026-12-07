@@ -813,21 +813,10 @@ input.switch {
   gap: 14px;
 }
 
-.thumb-save {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-
-.thumb-save .ico {
-  width: 15px;
-  height: 15px;
-}
-
-/* Single-video card: picture, then what the video is and how to save it,
-   then the two buttons one above the other. Everything fits within the
-   picture's height. */
+/* Single-video card: the picture, and beside it the title, the channel,
+   then two rows that end at the same right edge: quality with Download,
+   and the options with the Save thumbnail link. The picture is as tall as
+   the text, so nothing hangs below it. */
 .preview .thumb {
   width: 208px;
   aspect-ratio: auto;
@@ -844,35 +833,33 @@ input.switch {
   padding-top: 6px;
 }
 
-.side-actions {
+.options-row {
   display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  align-items: flex-end;
-  align-self: stretch;
-  gap: 6px;
-  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+  margin-top: 8px;
+  font-size: 13px;
 }
 
-.side-actions button {
-  justify-content: center;
+.options-row .toggles {
+  margin-top: 0;
 }
 
-/* In a narrow window the buttons go under the picture, side by side. */
-@media (max-width: 720px) {
-  .preview-row {
-    flex-wrap: wrap;
-  }
+.thumb-save {
+  margin-left: auto;
+  white-space: nowrap;
+}
 
+.thumb-save.busy {
+  pointer-events: none;
+  color: var(--muted);
+}
+
+@media (max-width: 640px) {
   .preview .thumb {
     width: 176px;
     min-height: 99px;
-  }
-
-  .side-actions {
-    flex-direction: row;
-    align-items: center;
-    justify-content: flex-end;
-    flex: 1 0 100%;
   }
 }
