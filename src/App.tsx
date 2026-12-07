@@ -351,7 +351,7 @@ export default function App() {
         resolution: audio ? null : c!.resolution,
         editor: settings.editor,
         audio_only: audio,
-        thumbnail: settings.save_thumbnail,
+        thumbnail: false,
         folder: null,
         index: null,
       },
@@ -412,7 +412,7 @@ export default function App() {
           resolution: audio || !quality ? null : quality,
           editor: settings.editor,
           audio_only: audio,
-          thumbnail: settings.save_thumbnail,
+          thumbnail: false,
           folder: l.data!.title,
           index: i + 1,
         },
@@ -519,14 +519,6 @@ export default function App() {
           onChange={(e) => update({ audio_only: e.currentTarget.checked })}
         />
         Audio only
-      </label>
-      <label class="toggle" title="Also saves the thumbnail picture as a JPG next to each downloaded file">
-        <input
-          type="checkbox"
-          checked={settings.save_thumbnail}
-          onChange={(e) => update({ save_thumbnail: e.currentTarget.checked })}
-        />
-        With thumbnail
       </label>
     </div>
   );
@@ -688,32 +680,7 @@ export default function App() {
         {(p) => (
           <section class="card preview">
             <div class="preview-row">
-            <div class="thumb-col">
-              <img class="thumb" src={thumbnail(p().id)} alt="" />
-              <button
-                class="ghost thumb-save"
-                classList={{ problem: p().thumb.state === "failed" }}
-                title={
-                  p().thumb.state === "saved"
-                    ? "Shows the saved picture in its folder"
-                    : p().thumb.state === "failed"
-                      ? (p().thumb as { message: string }).message
-                      : "Saves only the thumbnail picture as a JPG, without the video"
-                }
-                disabled={p().thumb.state === "saving"}
-                onClick={saveThumbnail}
-              >
-                <Icon name={p().thumb.state === "saved" ? "folder" : "image"} />
-                {
-                  {
-                    idle: "Save thumbnail",
-                    saving: "Saving…",
-                    saved: "Saved · show in folder",
-                    failed: "Could not save · try again",
-                  }[p().thumb.state]
-                }
-              </button>
-            </div>
+            <img class="thumb" src={thumbnail(p().id)} alt="" />
             <div class="info">
               <div class="title" classList={{ skeleton: !p().title }}>
                 {p().title || " "}
@@ -747,6 +714,22 @@ export default function App() {
                       </select>
                     </Show>
                     <span class="muted grow summary">{summary()}</span>
+                    <button
+                      class="thumb-save"
+                      classList={{ problem: p().thumb.state === "failed" }}
+                      title={
+                        p().thumb.state === "saved"
+                          ? "Shows the saved picture in its folder"
+                          : p().thumb.state === "failed"
+                            ? (p().thumb as { message: string }).message
+                            : "Saves only the thumbnail picture as a JPG, without the video"
+                      }
+                      disabled={p().thumb.state === "saving"}
+                      onClick={saveThumbnail}
+                    >
+                      <Icon name={p().thumb.state === "saved" ? "folder" : "image"} />
+                      <span>{{ idle: "Thumbnail", saving: "Saving…", saved: "Saved", failed: "Try again" }[p().thumb.state]}</span>
+                    </button>
                     <button class="primary" onClick={startDownload} disabled={settings.audio_only && !audioOffer()}>
                       <Icon name="download" /> Download
                     </button>

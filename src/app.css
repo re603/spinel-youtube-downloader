@@ -813,20 +813,25 @@ input.switch {
   gap: 14px;
 }
 
-.thumb-col {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+.thumb-save {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
   flex: none;
 }
 
-.thumb-save {
-  padding: 3px 6px;
-  margin-left: -6px;
+.thumb-save .ico {
+  width: 15px;
+  height: 15px;
 }
 
-.thumb-save .ico {
-  width: 14px;
-  height: 14px;
+/* In a narrow window the thumbnail button keeps only its icon, so the row still fits. */
+@media (max-width: 640px) {
+  .thumb-save span {
+    display: none;
+  }
+
+  .thumb-save {
+    padding: 7px 9px;
+  }
 }
