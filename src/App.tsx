@@ -476,7 +476,6 @@ export default function App() {
   // ------------------------------------------------------------ pieces
 
   const Toggles = () => (
-    <>
     <div class="toggles">
       <span class="toggle-group">
         <label class="toggle" title="Makes files that Adobe Premiere and other editors import directly">
@@ -513,6 +512,9 @@ export default function App() {
         Save thumbnail
       </label>
     </div>
+  );
+
+  const EditorHelp = () => (
     <Show when={editorHelp()}>
       <div class="explain">
         <strong>Editor-friendly</strong> makes a file that Adobe Premiere and other video editors open without
@@ -534,7 +536,6 @@ export default function App() {
         settings.
       </div>
     </Show>
-    </>
   );
 
   const SignInNotice = (props: { what: string }) => (
@@ -569,10 +570,10 @@ export default function App() {
             >
               {(a) => (
                 <span class="who" title="Signed in to YouTube">
+                  {a().name || "Signed in"}
                   <Show when={a().photo} fallback={<span class="dot" />}>
                     <img class="avatar" src={a().photo} alt="" referrerpolicy="no-referrer" />
                   </Show>
-                  {a().name || "Signed in"}
                 </span>
               )}
             </Show>
@@ -669,6 +670,7 @@ export default function App() {
       <Show when={preview()}>
         {(p) => (
           <section class="card preview">
+            <div class="preview-row">
             <img class="thumb" src={thumbnail(p().id)} alt="" />
             <div class="info">
               <div class="title" classList={{ skeleton: !p().title }}>
@@ -719,6 +721,8 @@ export default function App() {
                 <Toggles />
               </Show>
             </div>
+            </div>
+            <EditorHelp />
           </section>
         )}
       </Show>
@@ -760,6 +764,7 @@ export default function App() {
                   </button>
                 </div>
                 <Toggles />
+                <EditorHelp />
                 <div class="entries">
                   <For each={showAll() ? l().data!.entries : l().data!.entries.slice(0, 10)}>
                     {(e, i) => (

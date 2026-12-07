@@ -632,9 +632,12 @@ button:disabled {
   flex: none;
 }
 
+/* In settings: level with the name, not centred against the whole row. */
 .avatar.large {
   width: 40px;
   height: 40px;
+  align-self: flex-start;
+  margin-top: 2px;
 }
 
 .selectable {
@@ -670,7 +673,6 @@ button.help .ico {
 }
 
 .explain {
-  margin-top: 8px;
   padding: 10px 12px;
   background: var(--panel-2);
   border-radius: 8px;
@@ -796,4 +798,17 @@ input.switch {
 
 .job .buttons {
   align-items: center;
+}
+
+/* Preview card: picture and details side by side, anything else below both. */
+.preview {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.preview-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
 }
