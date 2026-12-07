@@ -175,14 +175,29 @@ export default function App() {
     setOffer(parsed && parsed.kind !== "other" && text !== link().trim() ? text : null);
   }
 
+  // Who is signed in. YouTube does not always answer at the first try (just
+  // after signing in, or with no connection yet), so it is asked a few times.
+  let accountAsk = 0;
+  function loadAccount() {
+    const ask = ++accountAsk;
+    const attempt = (left: number) =>
+      api.account().then((found) => {
+        if (ask !== accountAsk) return;
+        setAccount(found);
+        if (!found && signedIn() && left > 0) setTimeout(() => attempt(left - 1), 2500);
+      });
+    attempt(4);
+  }
+
   onMount(async () => {
     const off = [
       await api.onSetup(setSetup),
       await api.onAuth((yes) => {
         setSignedIn(yes);
         setAccount(null);
+        accountAsk++;
         if (!yes) return;
-        api.account().then(setAccount);
+        loadAccount();
         const p = preview();
         if (p?.needsSignIn) analyse(p.url);
         const l = list();
@@ -212,8 +227,10 @@ export default function App() {
     ];
     onCleanup(() => off.forEach((f) => f()));
     getName().then(setAppName);
-    api.signedIn().then(setSignedIn);
-    api.account().then(setAccount);
+    api.signedIn().then((yes) => {
+      setSignedIn(yes);
+      if (yes) loadAccount();
+    });
     api.getSettings().then((s) => {
       setSettings(s);
       setSettingsLoaded(true);

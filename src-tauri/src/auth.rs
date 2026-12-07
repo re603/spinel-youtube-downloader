@@ -3,9 +3,12 @@
 //! keeps on this machine encrypted with Windows DPAPI.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::webview::{Cookie, PageLoadEvent};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::tools::data_dir;
 
@@ -46,10 +49,15 @@ pub async fn account(app: &AppHandle) -> Option<Account> {
         }
     }
     let found = fetch_account(&load(app)?).await?;
-    if let Ok(bytes) = dpapi::protect(&serde_json::to_vec(&found).ok()?) {
+    remember_account(app, &found);
+    Some(found)
+}
+
+fn remember_account(app: &AppHandle, account: &Account) {
+    let bytes = serde_json::to_vec(account).ok().and_then(|b| dpapi::protect(&b).ok());
+    if let (Ok(path), Some(bytes)) = (account_path(app), bytes) {
         let _ = std::fs::write(path, bytes);
     }
-    Some(found)
 }
 
 /// Asks YouTube whose session this is (the same request its own account
@@ -68,7 +76,7 @@ async fn fetch_account(netscape: &str) -> Option<Account> {
         .collect();
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
         .build()
         .ok()?;
     let body = client
@@ -191,6 +199,8 @@ pub fn open_sign_in(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let handle = app.clone();
+    // YouTube loads more than once after signing in; one reader is enough.
+    let busy = Arc::new(AtomicBool::new(false));
     WebviewWindowBuilder::new(
         app,
         SIGNIN_LABEL,
@@ -206,28 +216,63 @@ pub fn open_sign_in(app: &AppHandle) -> Result<(), String> {
         {
             return;
         }
+        if busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let app = handle.clone();
+        let busy = busy.clone();
         // Reading cookies must not happen on the event thread (it deadlocks on Windows).
         tauri::async_runtime::spawn_blocking(move || {
-            let Ok(cookies) = window.cookies_for_url(YOUTUBE_URL.parse().unwrap()) else {
-                return;
-            };
-            if !cookies.iter().any(|c| SESSION_COOKIES.contains(&c.name())) {
-                return;
-            }
-            if save(&app, &to_netscape(&cookies)).is_ok() {
-                // A different account may have signed in.
-                if let Ok(path) = account_path(&app) {
-                    let _ = std::fs::remove_file(path);
-                }
-                let _ = app.emit("auth-changed", true);
-                let _ = window.close();
-            }
+            finish_sign_in(&app, &window);
+            busy.store(false, Ordering::SeqCst);
         });
     })
     .build()
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Saves the sign-in window's session once it has one, together with whose
+/// it is, then closes the window.
+fn finish_sign_in(app: &AppHandle, window: &WebviewWindow) {
+    let read = || {
+        let cookies = window.cookies_for_url(YOUTUBE_URL.parse().unwrap()).ok()?;
+        cookies
+            .iter()
+            .any(|c| SESSION_COOKIES.contains(&c.name()))
+            .then(|| to_netscape(&cookies))
+    };
+    let Some(mut session) = read() else {
+        return;
+    };
+    // In the first moments after signing in the session can still be
+    // incomplete, and YouTube then does not say whose it is. The window stays
+    // open a little longer and the cookies are read again until it does.
+    let mut who = None;
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(1200));
+            if let Some(newer) = read() {
+                session = newer;
+            }
+        }
+        who = tauri::async_runtime::block_on(fetch_account(&session));
+        if who.is_some() {
+            break;
+        }
+    }
+    if save(app, &session).is_err() {
+        return;
+    }
+    // A different account may have signed in.
+    if let Ok(path) = account_path(app) {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(who) = &who {
+        remember_account(app, who);
+    }
+    let _ = app.emit("auth-changed", true);
+    let _ = window.close();
 }
 
 /// Deletes the saved session and the sign-in window's browser profile data.
@@ -252,7 +297,7 @@ pub fn sign_out(app: &AppHandle) -> Result<(), String> {
                 if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(300));
             }
         });
     }
