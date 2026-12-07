@@ -339,8 +339,14 @@ select.quality {
   background: var(--panel-2);
   border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 7px 10px;
+  padding: 7px 30px 7px 12px;
   cursor: pointer;
+  /* Own arrow, so it has room on its right; the grey reads on both themes. */
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%238d9099' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 12px;
 }
 
 .spinner {
@@ -850,6 +856,11 @@ input.switch {
 .thumb-save {
   margin-left: auto;
   white-space: nowrap;
+  /* Nudged by eye: the underline makes it look low, and Download's rounded
+     corner makes its right edge look further in than it is. */
+  position: relative;
+  top: -2px;
+  margin-right: 3px;
 }
 
 .thumb-save.busy {
