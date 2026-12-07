@@ -1,6 +1,6 @@
 [package]
 name = "youtube-downloader"
-version = "0.1.0"
+version = "1.0.0"
 description = "Downloads YouTube videos at the best available quality"
 edition = "2024"
 publish = false
