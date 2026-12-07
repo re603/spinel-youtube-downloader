@@ -13,7 +13,7 @@ Paste a link, pick a quality, download.
 
 ## Install
 
-1. Open the [latest release](../../releases/latest) and download the file ending in `-setup.exe`.
+1. Open the [latest release](https://github.com/re603/spinel-youtube-downloader/releases/latest) and download the file ending in `-setup.exe`.
 2. Run it. The app installs for your Windows account only, so it does not ask for administrator rights.
 3. Start **Spinel YouTube Downloader** from the Start menu.
 
@@ -97,6 +97,8 @@ Remove the app from **Windows Settings → Apps → Installed apps**. The uninst
 You need Windows 10 or 11, [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) and [pnpm](https://pnpm.io/).
 
 ```powershell
+git clone https://github.com/re603/spinel-youtube-downloader.git
+cd spinel-youtube-downloader
 pnpm install
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
