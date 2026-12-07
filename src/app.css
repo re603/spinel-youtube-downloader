@@ -859,7 +859,7 @@ input.switch {
   /* Nudged by eye: the underline makes it look low, and Download's rounded
      corner makes its right edge look further in than it is. */
   position: relative;
-  top: -2px;
+  top: -1px;
   margin-right: 3px;
 }
 
