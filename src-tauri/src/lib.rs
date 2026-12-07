@@ -650,6 +650,10 @@ async fn run_download(app: &AppHandle, req: &Request, cancel: Arc<Notify>) -> Re
         let job = ytdlp::DownloadJob { info_json: &video.info_json, args, output_stem: &fetch_stem, total: plan.total };
         let mut fetched = ytdlp::download(app, job, cancel.clone(), &emit).await?;
         if !fetched.exists() {
+            // yt-dlp could not use ffmpeg. Make sure ffmpeg is intact
+            // (fetching it again if not), then join the streams here.
+            emit(stage(Stage::Merging, plan.total));
+            let _ = tools::repair(app).await;
             fetched = join_streams(app, &fetch_stem, &fetched).await?;
         }
 
@@ -733,6 +737,13 @@ fn open_file(app: AppHandle, path: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Starting the app a second time brings the open window forward.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())

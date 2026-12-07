@@ -145,6 +145,7 @@ async fn download_zip_entry(
     url: &str,
     suffix: &str,
     dest: &Path,
+    announce: bool,
 ) -> Result<(PathBuf, String), String> {
     use std::io::Write;
     let bad = || format!("The {tool} archive has an unexpected layout.");
@@ -210,7 +211,7 @@ async fn download_zip_entry(
     }
     let data_start = header_offset + 30 + (le16(&local, 26) + le16(&local, 28)) as u64;
 
-    let part = dest.with_extension("part");
+    let part = part_path(dest);
     let sink = HashingFile {
         file: std::fs::File::create(&part).map_err(|e| e.to_string())?,
         hasher: Sha256::new(),
@@ -232,7 +233,7 @@ async fn download_zip_entry(
             inflater.write_all(&chunk).map_err(|e| e.to_string())?;
         }
         received += chunk.len() as u64;
-        if received - last_emit >= 512 * 1024 {
+        if announce && received - last_emit >= 512 * 1024 {
             last_emit = received;
             let _ = app.emit("setup-progress", SetupProgress { tool, received, total });
         }
@@ -244,8 +245,47 @@ async fn download_zip_entry(
         let _ = std::fs::remove_file(&part);
         return Err(format!("The {tool} download was incomplete."));
     }
-    let _ = app.emit("setup-progress", SetupProgress { tool, received, total });
+    if announce {
+        let _ = app.emit("setup-progress", SetupProgress { tool, received, total });
+    }
     Ok((part, hex(&sink.hasher.finalize())))
+}
+
+/// A temporary name that no other download uses, not even one started by a
+/// second copy of the app: two writers on one file leave it damaged.
+fn part_path(dest: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dest.with_extension(format!("part-{}-{n}", std::process::id()))
+}
+
+/// SHA-256 of a file as it is on disk.
+async fn file_hash(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let n = file.read(&mut buffer).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+        }
+        Some(hex(&hasher.finalize()))
+    })
+    .await
+    .ok()?
+}
+
+/// Deletes a pinned tool whose content on disk is not what it should be, so
+/// that it is fetched again.
+async fn discard_if_damaged(path: &Path, want: &str) {
+    if path.exists() && !file_hash(path).await.is_some_and(|h| h.eq_ignore_ascii_case(want)) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -276,7 +316,7 @@ async fn download(
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("Could not download {tool}: {}", e.without_url()))?;
     let total = resp.content_length();
-    let part = dest.with_extension("part");
+    let part = part_path(dest);
     let mut file = tokio::fs::File::create(&part)
         .await
         .map_err(|e| e.to_string())?;
@@ -314,6 +354,24 @@ async fn install(part: &Path, dest: &Path, got: &str, want: &str, tool: &str) ->
 
 /// Makes sure every tool is present. Returns `true` when something was fetched.
 pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
+    ensure_with(app, true).await
+}
+
+/// Checks ffmpeg and the JavaScript runtime against their known content and
+/// fetches again what is damaged, without the "Setting up…" card. Returns
+/// `true` when something was replaced.
+pub async fn repair(app: &AppHandle) -> Result<bool, String> {
+    let _ = tokio::fs::remove_file(tools_dir(app)?.join(VERIFIED_MARKER)).await;
+    ensure_with(app, false).await
+}
+
+/// Written once the pinned tools on disk have been checked byte for byte.
+const VERIFIED_MARKER: &str = "verified-1";
+
+async fn ensure_with(app: &AppHandle, announce: bool) -> Result<bool, String> {
+    // One at a time, also when the interface asks twice.
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = RUNNING.lock().await;
     let dir = tools_dir(app)?;
     tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     let ytdlp = ytdlp_path(app)?;
@@ -322,7 +380,21 @@ pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
     let _ = tokio::fs::remove_file(dir.join("qjs.exe")).await;
     let _ = tokio::fs::remove_file(dir.join("yt-dlp.old.exe")).await;
     let ffmpeg = ffmpeg_path(app)?;
+    // Unfinished downloads of earlier runs.
+    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.file_name().to_string_lossy().contains(".part") {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+    let marker = dir.join(VERIFIED_MARKER);
+    if !marker.exists() {
+        discard_if_damaged(&ffmpeg, FFMPEG_SHA256).await;
+        discard_if_damaged(&deno, DENO_SHA256).await;
+    }
     if ytdlp.exists() && deno.exists() && ffmpeg.exists() {
+        let _ = tokio::fs::write(&marker, "").await;
         return Ok(false);
     }
     let client = client()?;
@@ -330,31 +402,42 @@ pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
     // Announce each tool before its first byte arrives, so the interface can
     // show "Setting up…" straight away.
     let starting = |tool: &str| {
-        let _ = app.emit("setup-progress", SetupProgress { tool, received: 0, total: None });
+        if announce {
+            let _ = app.emit("setup-progress", SetupProgress { tool, received: 0, total: None });
+        }
     };
 
     if !ffmpeg.exists() {
         starting("ffmpeg");
         let (part, got) =
-            download_zip_entry(app, &client, "ffmpeg", FFMPEG_ZIP_URL, FFMPEG_ENTRY_SUFFIX, &ffmpeg).await?;
+            download_zip_entry(app, &client, "ffmpeg", FFMPEG_ZIP_URL, FFMPEG_ENTRY_SUFFIX, &ffmpeg, announce).await?;
         install(&part, &ffmpeg, &got, FFMPEG_SHA256, "ffmpeg").await?;
         compact(&ffmpeg).await;
+        discard_if_damaged(&ffmpeg, FFMPEG_SHA256).await;
+        if !ffmpeg.exists() {
+            return Err("The video tools did not arrive intact. Try again.".into());
+        }
     }
 
     if !deno.exists() {
         starting("JavaScript runtime");
         let (part, got) =
-            download_zip_entry(app, &client, "JavaScript runtime", DENO_ZIP_URL, "deno.exe", &deno).await?;
+            download_zip_entry(app, &client, "JavaScript runtime", DENO_ZIP_URL, "deno.exe", &deno, announce).await?;
         install(&part, &deno, &got, DENO_SHA256, "The JavaScript runtime").await?;
         compact(&deno).await;
+        discard_if_damaged(&deno, DENO_SHA256).await;
+        if !deno.exists() {
+            return Err("The script runtime did not arrive intact. Try again.".into());
+        }
     }
 
     if !ytdlp.exists() {
         starting("yt-dlp");
         let want = latest_ytdlp_hash(&client).await?;
-        let (part, got) = download(app, &client, "yt-dlp", YTDLP_URL, &ytdlp, true).await?;
+        let (part, got) = download(app, &client, "yt-dlp", YTDLP_URL, &ytdlp, announce).await?;
         install(&part, &ytdlp, &got, &want, "yt-dlp").await?;
     }
+    let _ = tokio::fs::write(&marker, "").await;
     Ok(true)
 }
 
