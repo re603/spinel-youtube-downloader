@@ -1,0 +1,45 @@
+# Dependencies and build output
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Downloaded tools (fetched at runtime, never committed)
+/tools/
+*.exe
+*.dll
+*.zip
+*.7z
+
+# Test downloads and media
+downloads/
+test-downloads/
+*.mp4
+*.mkv
+*.webm
+*.m4a
+*.opus
+*.mp3
+*.wav
+*.mov
+*.part
+*.ytdl
+
+# Cookies and secrets
+cookies*
+*.cookies
+.env
+.env.*
+
+# Logs, screenshots, scratch
+*.log
+screenshots/
+scratch/
+
+# Editor / OS / assistant-local
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.claude/
