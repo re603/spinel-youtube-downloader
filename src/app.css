@@ -49,6 +49,26 @@ header,
   gap: 8px;
 }
 
+.check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.gap-top {
+  margin-top: 10px;
+}
+
+select {
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
 .spacer {
   flex: 1;
 }

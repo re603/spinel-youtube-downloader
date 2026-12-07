@@ -104,8 +104,9 @@ fn base_command(app: &AppHandle, cookies: Option<&CookieFile>) -> Result<Command
     Ok(cmd)
 }
 
-/// Returns yt-dlp's full JSON description of one video.
-pub async fn video_info(app: &AppHandle, url: &str) -> Result<serde_json::Value, YtError> {
+/// Returns yt-dlp's full JSON description of one video, both parsed and as
+/// the raw bytes (kept so a download can start without analysing again).
+pub async fn video_info(app: &AppHandle, url: &str) -> Result<(serde_json::Value, Vec<u8>), YtError> {
     let cookies = CookieFile::create(app)?;
     let mut cmd = base_command(app, cookies.as_ref())?;
     cmd.arg("--no-playlist").arg("-J").arg("--").arg(url);
@@ -117,6 +118,137 @@ pub async fn video_info(app: &AppHandle, url: &str) -> Result<serde_json::Value,
     if !out.status.success() {
         return Err(classify(&String::from_utf8_lossy(&out.stderr)));
     }
-    serde_json::from_slice(&out.stdout)
-        .map_err(|e| YtError::Other { message: format!("Unreadable yt-dlp output: {e}") })
+    let value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| YtError::Other { message: format!("Unreadable yt-dlp output: {e}") })?;
+    Ok((value, out.stdout))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Downloading,
+    Merging,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Progress {
+    pub stage: Stage,
+    /// Bytes fetched so far across all streams of this download.
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    /// Bytes per second.
+    pub speed: Option<f64>,
+    /// Seconds left for the stream being fetched.
+    pub eta: Option<f64>,
+}
+
+pub struct DownloadJob<'a> {
+    /// File holding the JSON from `video_info`.
+    pub info_json: &'a std::path::Path,
+    /// yt-dlp format expression, e.g. "401+258".
+    pub formats: String,
+    pub container: &'a str,
+    /// Destination without extension.
+    pub output_stem: &'a std::path::Path,
+    pub total: Option<u64>,
+}
+
+const PROGRESS_TEMPLATE: &str = "download:PROG|%(progress.status)s|%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.speed)s|%(progress.eta)s";
+
+/// Downloads the chosen streams and merges them without re-encoding.
+/// Returns the path of the finished file.
+pub async fn download(
+    app: &AppHandle,
+    job: DownloadJob<'_>,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<PathBuf, YtError> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let cookies = CookieFile::create(app)?;
+    let mut cmd = base_command(app, cookies.as_ref())?;
+    // A literal "%" in the name would be read as a template field.
+    let template = format!("{}.%(ext)s", job.output_stem.display().to_string().replace('%', "%%"));
+    cmd.arg("--load-info-json")
+        .arg(job.info_json)
+        .arg("-f")
+        .arg(&job.formats)
+        .arg("--merge-output-format")
+        .arg(job.container)
+        .arg("--ffmpeg-location")
+        .arg(tools::ffmpeg_path(app)?)
+        .arg("-o")
+        .arg(template)
+        .args(["--no-overwrites", "--no-mtime", "--concurrent-fragments", "4"])
+        .args(["--newline", "--progress", "--progress-delta", "0.25"])
+        .arg("--progress-template")
+        .arg(PROGRESS_TEMPLATE)
+        .arg("--progress-template")
+        .arg("postprocess:POST|%(progress.status)s|%(progress.postprocessor)s")
+        .arg("--print")
+        .arg("after_move:DONE|%(filepath)s");
+
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+    // Depending on its mode yt-dlp writes progress to stdout or stderr, so
+    // both are read line by line into one queue.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let tx2 = tx.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = tx.send(line);
+        }
+    });
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = tx2.send(line);
+        }
+    });
+
+    let mut done_path = None;
+    let mut other_output = String::new();
+    let mut per_stream: Vec<(String, u64)> = Vec::new();
+    while let Some(line) = rx.recv().await {
+        let mut parts = line.split('|');
+        match parts.next() {
+            Some("PROG") => {
+                let _status = parts.next();
+                let id = parts.next().unwrap_or_default().to_string();
+                let bytes = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) as u64;
+                let speed = parts.next().and_then(|s| s.parse::<f64>().ok());
+                let eta = parts.next().and_then(|s| s.parse::<f64>().ok());
+                match per_stream.iter_mut().find(|(i, _)| *i == id) {
+                    Some(entry) => entry.1 = entry.1.max(bytes),
+                    None => per_stream.push((id, bytes)),
+                }
+                on_progress(Progress {
+                    stage: Stage::Downloading,
+                    downloaded: per_stream.iter().map(|(_, b)| b).sum(),
+                    total: job.total,
+                    speed,
+                    eta,
+                });
+            }
+            Some("POST") => on_progress(Progress {
+                stage: Stage::Merging,
+                downloaded: per_stream.iter().map(|(_, b)| b).sum(),
+                total: job.total,
+                speed: None,
+                eta: None,
+            }),
+            Some("DONE") => done_path = Some(PathBuf::from(line["DONE|".len()..].to_string())),
+            _ => {
+                other_output.push_str(&line);
+                other_output.push('\n');
+            }
+        }
+    }
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    drop(cookies);
+    if !status.success() {
+        return Err(classify(&other_output));
+    }
+    done_path.ok_or_else(|| YtError::Other { message: "yt-dlp finished without reporting a file.".into() })
 }
