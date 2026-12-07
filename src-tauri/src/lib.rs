@@ -506,6 +506,40 @@ fn remove_leftovers(stem: &Path) {
     }
 }
 
+/// yt-dlp sometimes reports success but leaves the video and the audio as
+/// two files ("<name>.f400.mp4", "<name>.f251.webm") instead of one. This
+/// joins them into the file that was expected.
+async fn join_streams(app: &AppHandle, stem: &Path, expected: &Path) -> Result<PathBuf, YtError> {
+    let missing = || YtError::Other { message: "The download ended without a file. Try again.".into() };
+    let (Some(dir), Some(name)) = (stem.parent(), stem.file_name()) else {
+        return Err(missing());
+    };
+    let prefix = format!("{}.f", name.to_string_lossy());
+    let mut parts: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|entry| {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            file.strip_prefix(&prefix).is_some_and(|rest| {
+                rest.starts_with(|c: char| c.is_ascii_digit()) && !rest.contains(".part") && !rest.ends_with(".ytdl")
+            })
+        })
+        .map(|entry| entry.path())
+        .collect();
+    if parts.len() < 2 {
+        return Err(missing());
+    }
+    parts.sort();
+    let ext = expected.extension().and_then(|e| e.to_str()).unwrap_or("mkv");
+    let working = PathBuf::from(format!("{}.temp.{ext}", stem.display()));
+    convert::merge(app, &parts, &working).await?;
+    std::fs::rename(&working, expected).map_err(|e| e.to_string())?;
+    for part in parts {
+        let _ = std::fs::remove_file(part);
+    }
+    Ok(expected.to_path_buf())
+}
+
 // ---------------------------------------------------------------- download
 
 #[derive(Deserialize)]
@@ -614,7 +648,10 @@ async fn run_download(app: &AppHandle, req: &Request, cancel: Arc<Notify>) -> Re
             None => stem.clone(),
         };
         let job = ytdlp::DownloadJob { info_json: &video.info_json, args, output_stem: &fetch_stem, total: plan.total };
-        let fetched = ytdlp::download(app, job, cancel.clone(), &emit).await?;
+        let mut fetched = ytdlp::download(app, job, cancel.clone(), &emit).await?;
+        if !fetched.exists() {
+            fetched = join_streams(app, &fetch_stem, &fetched).await?;
+        }
 
         let Some((target, copy_audio)) = plan.convert else {
             return Ok(fetched);

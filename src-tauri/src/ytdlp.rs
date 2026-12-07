@@ -369,7 +369,15 @@ pub async fn download(
     if !status.success() {
         return Err(classify(&other_output));
     }
-    done_path.ok_or_else(|| YtError::Other { message: "The download ended without a file. Try again.".into() })
+    let path = done_path
+        .ok_or_else(|| YtError::Other { message: "The download ended without a file. Try again.".into() })?;
+    if !path.exists() {
+        // Keep what yt-dlp said, so the cause can be found afterwards.
+        if let Ok(dir) = tools::data_dir(app) {
+            let _ = std::fs::write(dir.join("last-problem.log"), &other_output);
+        }
+    }
+    Ok(path)
 }
 
 #[cfg(test)]

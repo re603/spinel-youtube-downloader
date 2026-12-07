@@ -121,3 +121,40 @@ pub async fn convert(
     }
     Ok(())
 }
+
+/// Joins separately downloaded video and audio files into one file without
+/// re-encoding. Used when yt-dlp leaves the streams unmerged (it does that,
+/// without reporting an error, when its own check of ffmpeg fails).
+pub async fn merge(app: &AppHandle, inputs: &[std::path::PathBuf], output: &Path) -> Result<(), YtError> {
+    let mut cmd = Command::new(tools::ffmpeg_path(app)?);
+    cmd.args(["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]);
+    for input in inputs {
+        cmd.arg("-i").arg(input);
+    }
+    // Video first, then audio, whichever file each is in.
+    for kind in ["v", "a"] {
+        for index in 0..inputs.len() {
+            cmd.args(["-map", &format!("{index}:{kind}?")]);
+        }
+    }
+    cmd.args(["-c", "copy"]);
+    if output.extension().is_some_and(|e| e == "mp4") {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .creation_flags(CREATE_NO_WINDOW);
+    let child = cmd.spawn().map_err(|e| format!("Could not start the video tools: {e}"))?;
+    children::adopt(&child);
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(output);
+        let text = String::from_utf8_lossy(&out.stderr);
+        let last = text.lines().last().unwrap_or("unknown error");
+        return Err(YtError::Other { message: format!("Joining video and audio failed: {last}") });
+    }
+    Ok(())
+}
