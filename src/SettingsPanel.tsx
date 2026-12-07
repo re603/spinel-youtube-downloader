@@ -1,11 +1,12 @@
 import { createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { api, type Settings } from "./api";
+import { api, type Account, type Settings } from "./api";
 import { Icon } from "./icons";
 
 type Props = {
   settings: Settings;
   update: (patch: Partial<Settings>) => void;
   signedIn: boolean;
+  account: Account | null;
   onClose: () => void;
 };
 
@@ -109,7 +110,10 @@ export function SettingsPanel(props: Props) {
         <div class="setting">
           <div class="grow">
             <div class="name">Editor-friendly video</div>
-            <div class="muted">ProRes files are very large (about 1 GB per minute at 1080p)</div>
+            <div class="muted">
+              Used when Editor-friendly is on and a conversion is needed. H.264 suits almost everything; ProRes files
+              are very large (about 1 GB per minute at 1080p)
+            </div>
           </div>
           <Choice
             value={props.settings.prores ? "prores" : "h264"}
@@ -135,14 +139,24 @@ export function SettingsPanel(props: Props) {
         </label>
 
         <div class="setting">
+          <Show when={props.signedIn && props.account?.photo}>
+            <img class="avatar large" src={props.account!.photo} alt="" referrerpolicy="no-referrer" />
+          </Show>
           <div class="grow">
-            <div class="name">YouTube account</div>
+            <div class="name">
+              <Show when={props.signedIn && props.account?.name} fallback="YouTube account">
+                {props.account!.name}
+              </Show>
+            </div>
+            <Show when={props.signedIn && props.account?.email}>
+              <div class="muted ellipsis selectable">{props.account!.email}</div>
+            </Show>
             <div class="muted">
               <Show
                 when={props.signedIn}
                 fallback="Not signed in. Needed only for videos YouTube will not show otherwise."
               >
-                Signed in. Heavy downloading can get an account flagged; a second account is safer.
+                Signed in to YouTube. Heavy downloading can get an account flagged; a second account is safer.
               </Show>
             </div>
           </div>

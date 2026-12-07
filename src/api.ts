@@ -60,6 +60,8 @@ export type Request = {
   index: number | null;
 };
 
+export type Account = { name: string; email: string; photo: string };
+
 export type YtError =
   | { kind: "sign_in_required" }
   | { kind: "cancelled" }
@@ -82,6 +84,7 @@ export const api = {
   updateEngine: (force = false) => invoke<boolean>("update_engine", { force }),
   toolVersions: () => invoke<{ ytdlp: string; ffmpeg: string; runtime: string }>("tool_versions"),
   signedIn: () => invoke<boolean>("signed_in"),
+  account: () => invoke<Account | null>("account"),
   signIn: () => invoke<void>("sign_in"),
   signOut: () => invoke<void>("sign_out"),
   getSettings: () => invoke<Settings>("get_settings"),

@@ -20,6 +20,87 @@ fn store_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("session.bin"))
 }
 
+fn account_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("account.bin"))
+}
+
+/// Who is signed in, for display. Kept encrypted like the session itself.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Account {
+    pub name: String,
+    pub email: String,
+    /// Address of the profile picture.
+    pub photo: String,
+}
+
+/// The signed-in account. Read from the encrypted copy on disk; asked from
+/// YouTube with the saved session the first time.
+pub async fn account(app: &AppHandle) -> Option<Account> {
+    if !is_signed_in(app) {
+        return None;
+    }
+    let path = account_path(app).ok()?;
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Some(found) = dpapi::unprotect(&bytes).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            return Some(found);
+        }
+    }
+    let found = fetch_account(&load(app)?).await?;
+    if let Ok(bytes) = dpapi::protect(&serde_json::to_vec(&found).ok()?) {
+        let _ = std::fs::write(path, bytes);
+    }
+    Some(found)
+}
+
+/// Asks YouTube whose session this is (the same request its own account
+/// menu makes).
+async fn fetch_account(netscape: &str) -> Option<Account> {
+    let cookies: Vec<String> = netscape
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+            if line.starts_with('#') {
+                return None;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            (fields.len() >= 7 && fields[0].ends_with("youtube.com")).then(|| format!("{}={}", fields[5], fields[6]))
+        })
+        .collect();
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let body = client
+        .get("https://www.youtube.com/getAccountSwitcherEndpoint")
+        .header("Cookie", cookies.join("; "))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    // The answer starts with a few guard characters before the JSON.
+    let json: serde_json::Value = serde_json::from_str(&body[body.find('{')?..]).ok()?;
+    let list = &json["data"]["actions"][0]["getMultiPageMenuAction"]["menu"]["multiPageMenuRenderer"]["sections"][0]
+        ["accountSectionListRenderer"];
+    let header = &list["header"]["googleAccountHeaderRenderer"];
+    let items = list["contents"][0]["accountItemSectionRenderer"]["contents"].as_array()?;
+    let selected = items
+        .iter()
+        .map(|i| &i["accountItem"])
+        .find(|a| a["isSelected"].as_bool() == Some(true))?;
+    let text = |v: &serde_json::Value| v["simpleText"].as_str().unwrap_or_default().to_string();
+    let name = text(&selected["accountName"]);
+    Some(Account {
+        name: if name.is_empty() { text(&header["name"]) } else { name },
+        email: text(&header["email"]),
+        photo: selected["accountPhoto"]["thumbnails"][0]["url"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
 fn profile_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("signin-profile"))
 }
@@ -135,6 +216,10 @@ pub fn open_sign_in(app: &AppHandle) -> Result<(), String> {
                 return;
             }
             if save(&app, &to_netscape(&cookies)).is_ok() {
+                // A different account may have signed in.
+                if let Ok(path) = account_path(&app) {
+                    let _ = std::fs::remove_file(path);
+                }
                 let _ = app.emit("auth-changed", true);
                 let _ = window.close();
             }
@@ -155,6 +240,9 @@ pub fn sign_out(app: &AppHandle) -> Result<(), String> {
         if path.exists() {
             std::fs::remove_file(path).map_err(|e| e.to_string())?;
         }
+    }
+    if let Ok(path) = account_path(app) {
+        let _ = std::fs::remove_file(path);
     }
     // The profile folder stays locked for a moment after the window closes,
     // so removal is retried for a few seconds (and again at the next start).

@@ -13,6 +13,7 @@ import {
   playlistUrl,
   thumbnail,
   watchUrl,
+  type Account,
   type Analysis,
   type Playlist,
   type Request,
@@ -93,6 +94,9 @@ export default function App() {
   const [setupError, setSetupError] = createSignal<string | null>(null);
   const [ready, setReady] = createSignal(false);
   const [signedIn, setSignedIn] = createSignal(false);
+  const [account, setAccount] = createSignal<Account | null>(null);
+  const [editorHelp, setEditorHelp] = createSignal(false);
+  const [showAll, setShowAll] = createSignal(false);
   const [settings, setSettings] = createStore<Settings>({ ...DEFAULT_SETTINGS });
   const [settingsLoaded, setSettingsLoaded] = createSignal(false);
   const [showSettings, setShowSettings] = createSignal(false);
@@ -169,7 +173,9 @@ export default function App() {
       await api.onSetup(setSetup),
       await api.onAuth((yes) => {
         setSignedIn(yes);
+        setAccount(null);
         if (!yes) return;
+        api.account().then(setAccount);
         const p = preview();
         if (p?.needsSignIn) analyse(p.url);
         const l = list();
@@ -200,6 +206,7 @@ export default function App() {
     onCleanup(() => off.forEach((f) => f()));
     getName().then(setAppName);
     api.signedIn().then(setSignedIn);
+    api.account().then(setAccount);
     api.getSettings().then((s) => {
       setSettings(s);
       setSettingsLoaded(true);
@@ -345,6 +352,7 @@ export default function App() {
     const url = playlistUrl(id);
     setPreview(null);
     if (list()?.url === url) return;
+    setShowAll(false);
     setList({ url, data: null, picked: {}, error: null, needsSignIn: false });
     if (ready()) loadPlaylist(url);
   }
@@ -468,11 +476,26 @@ export default function App() {
   // ------------------------------------------------------------ pieces
 
   const Toggles = () => (
+    <>
     <div class="toggles">
-      <label class="toggle" title="Makes files that Adobe Premiere and other editors import directly">
-        <input type="checkbox" checked={settings.editor} onChange={(e) => update({ editor: e.currentTarget.checked })} />
-        Editor-friendly
-      </label>
+      <span class="toggle-group">
+        <label class="toggle" title="Makes files that Adobe Premiere and other editors import directly">
+          <input
+            type="checkbox"
+            checked={settings.editor}
+            onChange={(e) => update({ editor: e.currentTarget.checked })}
+          />
+          Editor-friendly
+        </label>
+        <button
+          class="help"
+          classList={{ on: editorHelp() }}
+          title="What does Editor-friendly do?"
+          onClick={() => setEditorHelp((v) => !v)}
+        >
+          <Icon name="help" />
+        </button>
+      </span>
       <label class="toggle" title="Saves only the sound">
         <input
           type="checkbox"
@@ -490,6 +513,28 @@ export default function App() {
         Save thumbnail
       </label>
     </div>
+    <Show when={editorHelp()}>
+      <div class="explain">
+        <strong>Editor-friendly</strong> makes a file that Adobe Premiere and other video editors open without
+        trouble. YouTube's best-quality streams use newer formats (AV1, VP9, Opus) that many editors refuse.
+        <ul>
+          <li>
+            <strong>1080p and below:</strong> the app takes YouTube's own editor-ready version (H.264 video, AAC
+            audio). No waiting, nothing is converted.
+          </li>
+          <li>
+            <strong>Above 1080p:</strong> YouTube has no such version, so the app downloads the best one and converts
+            it on your computer. This takes a while and the file is larger; the picture stays visually the same.
+          </li>
+          <li>
+            <strong>Audio only:</strong> saved as M4A (AAC), or WAV if that is your audio format.
+          </li>
+        </ul>
+        Leave it off for watching: you get YouTube's best quality in a smaller file. ProRes output can be chosen in
+        settings.
+      </div>
+    </Show>
+    </>
   );
 
   const SignInNotice = (props: { what: string }) => (
@@ -514,7 +559,23 @@ export default function App() {
             <span class="note">{note()}</span>
           </Show>
           <Show when={signedIn()}>
-            <span class="dot" /> Signed in
+            <Show
+              when={account()}
+              fallback={
+                <>
+                  <span class="dot" /> Signed in
+                </>
+              }
+            >
+              {(a) => (
+                <span class="who" title="Signed in to YouTube">
+                  <Show when={a().photo} fallback={<span class="dot" />}>
+                    <img class="avatar" src={a().photo} alt="" referrerpolicy="no-referrer" />
+                  </Show>
+                  {a().name || "Signed in"}
+                </span>
+              )}
+            </Show>
           </Show>
           <button class="icon" title="Settings" onClick={() => setShowSettings(true)}>
             <Icon name="settings" />
@@ -561,6 +622,7 @@ export default function App() {
         )}
       </Show>
 
+      <div class="scroll">
       <Show when={signedIn() && settingsLoaded() && !settings.account_note_seen}>
         <section class="card notice">
           <div class="grow">
@@ -699,7 +761,7 @@ export default function App() {
                 </div>
                 <Toggles />
                 <div class="entries">
-                  <For each={l().data!.entries}>
+                  <For each={showAll() ? l().data!.entries : l().data!.entries.slice(0, 10)}>
                     {(e, i) => (
                       <label class="entry">
                         <input type="checkbox" checked={!!l().picked[e.id]} onChange={() => togglePick(e.id)} />
@@ -709,6 +771,11 @@ export default function App() {
                       </label>
                     )}
                   </For>
+                  <Show when={!showAll() && l().data!.entries.length > 10}>
+                    <a class="textlink more" onClick={() => setShowAll(true)}>
+                      Show all {l().data!.entries.length} videos
+                    </a>
+                  </Show>
                 </div>
               </Match>
               <Match when={true}>
@@ -833,12 +900,14 @@ export default function App() {
           </For>
         </Show>
       </section>
+      </div>
 
       <Show when={showSettings()}>
         <SettingsPanel
           settings={settings}
           update={update}
           signedIn={signedIn()}
+          account={account()}
           onClose={() => setShowSettings(false)}
         />
       </Show>

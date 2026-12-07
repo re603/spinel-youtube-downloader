@@ -102,6 +102,12 @@ fn signed_in(app: AppHandle) -> bool {
     auth::is_signed_in(&app)
 }
 
+/// Name, address and picture of the signed-in account, if any.
+#[tauri::command]
+async fn account(app: AppHandle) -> Option<auth::Account> {
+    auth::account(&app).await
+}
+
 #[tauri::command]
 async fn sign_in(app: AppHandle) -> Result<(), String> {
     auth::open_sign_in(&app)
@@ -776,6 +782,7 @@ pub fn run() {
             update_engine,
             tool_versions,
             signed_in,
+            account,
             sign_in,
             sign_out,
             get_settings,

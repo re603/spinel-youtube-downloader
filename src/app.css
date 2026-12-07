@@ -391,7 +391,8 @@ select.quality {
 
 /* Queue */
 
-.queue {
+/* Everything under the link field scrolls as one page. */
+.scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -399,7 +400,21 @@ select.quality {
   padding: 0 20px 16px;
   display: flex;
   flex-direction: column;
+  gap: 12px;
+}
+
+.scroll > * {
+  flex: none;
+}
+
+.queue {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
+}
+
+.scroll > .queue:last-child {
+  flex: 1 0 auto;
 }
 
 .empty {
@@ -532,18 +547,24 @@ button:disabled {
   flex-direction: column;
   align-items: stretch;
   gap: 10px;
-  min-height: 0;
-  flex: 0 1 auto;
 }
 
 .playlist > .spinner {
   align-self: center;
 }
 
+/* Stays in view while the list scrolls, so Download is always within reach. */
 .playlist-head {
   display: flex;
   align-items: center;
   gap: 10px;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+  margin: -14px -14px 0;
+  padding: 14px 14px 4px;
+  border-radius: var(--radius) var(--radius) 0 0;
 }
 
 .playlist .title {
@@ -555,9 +576,6 @@ button:disabled {
 }
 
 .entries {
-  overflow-y: auto;
-  max-height: 232px;
-  min-height: 60px;
   border-top: 1px solid var(--line);
   margin: 0 -14px -14px;
   padding: 6px 8px;
@@ -589,6 +607,90 @@ button:disabled {
   gap: 10px;
   font-size: 12.5px;
   margin: -2px 4px -4px;
+}
+
+.more {
+  display: block;
+  padding: 7px 8px 5px 40px;
+  font-size: 13px;
+}
+
+/* Account */
+
+.who {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--fg);
+}
+
+.avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--panel-2);
+  flex: none;
+}
+
+.avatar.large {
+  width: 40px;
+  height: 40px;
+}
+
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+/* Editor-friendly explanation */
+
+.toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+button.help {
+  background: none;
+  border: none;
+  padding: 2px;
+  color: var(--muted);
+  border-radius: 50%;
+}
+
+button.help:hover,
+button.help.on {
+  color: var(--fg);
+}
+
+button.help .ico {
+  width: 15px;
+  height: 15px;
+}
+
+.explain {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.explain strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.explain ul {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+.explain li {
+  margin: 3px 0;
 }
 
 /* Settings */
