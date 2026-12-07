@@ -1,4 +1,5 @@
 mod auth;
+mod children;
 mod convert;
 mod select;
 mod settings;
@@ -41,6 +42,39 @@ struct Engine {
     jobs: Mutex<HashMap<String, Arc<Notify>>>,
     slots: Arc<Semaphore>,
     settings: Mutex<Settings>,
+    /// Files being written right now (paths without extension).
+    active: Mutex<Vec<PathBuf>>,
+}
+
+/// The list of files being written is also kept on disk, so that partial
+/// files can be removed at the next start if the app is closed or stops
+/// in the middle of a download.
+fn active_list(app: &AppHandle) -> Option<PathBuf> {
+    Some(tools::data_dir(app).ok()?.join("active.txt"))
+}
+
+fn set_active(app: &AppHandle, stem: &Path, on: bool) {
+    let engine = app.state::<Engine>();
+    let mut active = engine.active.lock().unwrap();
+    active.retain(|p| p != stem);
+    if on {
+        active.push(stem.to_path_buf());
+    }
+    if let Some(list) = active_list(app) {
+        let text: String = active.iter().map(|p| format!("{}
+", p.display())).collect();
+        let _ = std::fs::write(list, text);
+    }
+}
+
+fn clean_interrupted(app: &AppHandle) {
+    let Some(list) = active_list(app) else {
+        return;
+    };
+    if let Ok(text) = std::fs::read_to_string(&list) {
+        text.lines().filter(|l| !l.is_empty()).for_each(|l| remove_leftovers(Path::new(l)));
+    }
+    let _ = std::fs::remove_file(list);
 }
 
 // ---------------------------------------------------------------- set-up
@@ -48,6 +82,17 @@ struct Engine {
 #[tauri::command]
 async fn ensure_tools(app: AppHandle) -> Result<bool, String> {
     tools::ensure(&app).await
+}
+
+/// Looks for a newer yt-dlp and installs it. `true` when one was installed.
+#[tauri::command]
+async fn update_engine(app: AppHandle, force: bool) -> Result<bool, String> {
+    tools::update_ytdlp(&app, force).await
+}
+
+#[tauri::command]
+async fn tool_versions(app: AppHandle) -> Result<tools::Versions, String> {
+    tools::versions(&app).await
 }
 
 // ---------------------------------------------------------------- account
@@ -555,6 +600,7 @@ async fn run_download(app: &AppHandle, req: &Request, cancel: Arc<Notify>) -> Re
         base = format!("{base} [{r}p]");
     }
     let stem = free_stem(&dir, &base, &plan.ext);
+    set_active(app, &stem, true);
 
     let result = async {
         emit(stage(Stage::Downloading, plan.total));
@@ -594,6 +640,7 @@ async fn run_download(app: &AppHandle, req: &Request, cancel: Arc<Notify>) -> Re
     if result.is_err() {
         remove_leftovers(&stem);
     }
+    set_active(app, &stem, false);
     if result.is_ok() && !req.audio_only && plan.resolution.is_some() {
         let mut current = engine.settings.lock().unwrap();
         if current.last_resolution != req.resolution {
@@ -654,6 +701,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle().clone();
+            auth::clean_up(&handle);
+            clean_interrupted(&handle);
             // Analyses saved by earlier runs are of no use any more.
             if let Ok(dir) = tools::data_dir(&handle) {
                 let _ = std::fs::remove_dir_all(dir.join("tmp"));
@@ -663,11 +712,21 @@ pub fn run() {
                 jobs: Mutex::default(),
                 slots: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
                 settings: Mutex::new(settings::load(&handle)),
+                active: Mutex::default(),
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // Closing the main window ends the app, even if the sign-in
+            // window is still open. Helper programs end with it (children.rs).
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.app_handle().exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             ensure_tools,
+            update_engine,
+            tool_versions,
             signed_in,
             sign_in,
             sign_out,

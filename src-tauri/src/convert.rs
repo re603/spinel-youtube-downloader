@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Notify;
 
-use crate::tools;
+use crate::{children, tools};
 use crate::ytdlp::YtError;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -50,7 +50,7 @@ pub async fn convert(
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1"]);
     match target {
         Target::H264 => {
-            // CRF 14 is visually transparent; the preset only trades encoding
+            // CRF 17 is visually transparent for YouTube's streams; the preset only trades encoding
             // time against file size, not quality.
             cmd.args(["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]);
             if copy_audio {
@@ -77,6 +77,7 @@ pub async fn convert(
         .creation_flags(CREATE_NO_WINDOW);
 
     let mut child = cmd.spawn().map_err(|e| format!("Could not start the converter: {e}"))?;
+    children::adopt(&child);
     let stderr = child.stderr.take().expect("piped stderr");
     let errors = tokio::spawn(async move {
         let mut text = String::new();

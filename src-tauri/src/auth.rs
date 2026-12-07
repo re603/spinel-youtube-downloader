@@ -156,11 +156,28 @@ pub fn sign_out(app: &AppHandle) -> Result<(), String> {
             std::fs::remove_file(path).map_err(|e| e.to_string())?;
         }
     }
-    // The profile folder may still be locked for a moment after the window
-    // closes; a leftover is removed on the next sign-out.
+    // The profile folder stays locked for a moment after the window closes,
+    // so removal is retried for a few seconds (and again at the next start).
     if let Ok(dir) = profile_dir(app) {
-        let _ = std::fs::remove_dir_all(dir);
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
     }
     let _ = app.emit("auth-changed", false);
     Ok(())
+}
+
+/// At start-up: when signed out, nothing of an earlier Google session may
+/// remain in the sign-in window's profile.
+pub fn clean_up(app: &AppHandle) {
+    if !is_signed_in(app) {
+        if let Ok(dir) = profile_dir(app) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }

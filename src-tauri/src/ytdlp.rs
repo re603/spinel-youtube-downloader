@@ -8,7 +8,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 use tokio::process::Command;
 
-use crate::{auth, tools};
+use crate::{auth, children, tools};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static RUN_ID: AtomicU64 = AtomicU64::new(0);
@@ -48,8 +48,69 @@ fn classify(stderr: &str) -> YtError {
         .rev()
         .find(|l| l.starts_with("ERROR:"))
         .map(|l| l.trim_start_matches("ERROR:").trim().to_string())
-        .unwrap_or_else(|| "yt-dlp failed without an error message.".into());
-    YtError::Other { message }
+        .unwrap_or_else(|| "The download engine stopped without saying why. Try again.".into());
+    YtError::Other { message: plain(&message) }
+}
+
+/// Turns yt-dlp's wording into a plain sentence with one suggested action.
+/// Messages that are not recognised are passed on, without yt-dlp's prefixes.
+fn plain(message: &str) -> String {
+    let lower = message.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    let text = if has(&["drm"]) {
+        "This video is copy-protected and cannot be downloaded."
+    } else if has(&["not available in your country", "blocked it in your country", "geo-restricted", "geo restricted"]) {
+        "This video is not available in your country."
+    } else if has(&["live event will begin", "premieres in", "premiere will begin"]) {
+        "This video has not been shown yet. Try again once it is out."
+    } else if has(&["playlist does not exist", "playlist is private"]) {
+        "This playlist does not exist or is private."
+    } else if has(&["video unavailable", "video is unavailable", "video is not available", "has been removed", "has been terminated", "no longer available", "does not exist"]) {
+        "This video is not available on YouTube. It may have been removed or made private."
+    } else if has(&["http error 429", "too many requests"]) {
+        "YouTube is limiting requests from this connection. Wait a few minutes, then try again."
+    } else if has(&["http error 403"]) {
+        "YouTube refused the download. Try again; if it keeps failing, sign out and sign in again."
+    } else if has(&["no space left", "errno 28", "not enough space"]) {
+        "The disk is full. Free some space, then try again."
+    } else if has(&["permission denied", "errno 13", "access is denied"]) {
+        "Could not write to the download folder. Choose another folder in settings."
+    } else if has(&["requested format is not available"]) {
+        "YouTube no longer offers this quality for the video. Paste the link again to see what is available."
+    } else if has(&["unsupported url", "incomplete youtube id", "is not a valid url", "truncated"]) {
+        "This link does not lead to a YouTube video. Copy the link again from YouTube."
+    } else if has(&[
+        "getaddrinfo",
+        "timed out",
+        "unable to download webpage",
+        "unable to download api page",
+        "connection reset",
+        "connection aborted",
+        "network is unreachable",
+        "winerror 10",
+        "name resolution",
+        "ssl",
+    ]) {
+        "Could not reach YouTube. Check your internet connection, then try again."
+    } else {
+        // "[youtube] dQw4w9WgXcQ: Something happened" -> "Something happened"
+        let rest = match message.strip_prefix('[') {
+            Some(after) => after.split_once("] ").map(|(_, r)| r).unwrap_or(message),
+            None => message,
+        };
+        return match rest.split_once(": ") {
+            Some((id, r)) if id.len() == 11 && !id.contains(' ') => r.to_string(),
+            _ => rest.to_string(),
+        };
+    };
+    text.to_string()
+}
+
+/// Runs a prepared command to its end and collects its output.
+async fn run(mut cmd: Command) -> Result<std::process::Output, YtError> {
+    let child = cmd.spawn().map_err(|e| format!("Could not start the download engine: {e}"))?;
+    children::adopt(&child);
+    child.wait_with_output().await.map_err(|e| YtError::Other { message: e.to_string() })
 }
 
 /// A temporary plain-text cookie file for one yt-dlp run. yt-dlp refreshes
@@ -124,16 +185,13 @@ async fn video_info_once(app: &AppHandle, url: &str) -> Result<(serde_json::Valu
     let cookies = CookieFile::create(app)?;
     let mut cmd = base_command(app, cookies.as_ref())?;
     cmd.arg("--no-playlist").arg("-J").arg("--").arg(url);
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+    let out = run(cmd).await?;
     drop(cookies);
     if !out.status.success() {
         return Err(classify(&String::from_utf8_lossy(&out.stderr)));
     }
     let value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| YtError::Other { message: format!("Unreadable yt-dlp output: {e}") })?;
+        .map_err(|e| YtError::Other { message: format!("The download engine gave an unreadable answer ({e}). Try again.") })?;
     Ok((value, out.stdout))
 }
 
@@ -142,16 +200,13 @@ pub async fn playlist_info(app: &AppHandle, url: &str) -> Result<serde_json::Val
     let cookies = CookieFile::create(app)?;
     let mut cmd = base_command(app, cookies.as_ref())?;
     cmd.arg("--flat-playlist").arg("-J").arg("--").arg(url);
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+    let out = run(cmd).await?;
     drop(cookies);
     if !out.status.success() {
         return Err(classify(&String::from_utf8_lossy(&out.stderr)));
     }
     serde_json::from_slice(&out.stdout)
-        .map_err(|e| YtError::Other { message: format!("Unreadable yt-dlp output: {e}") })
+        .map_err(|e| YtError::Other { message: format!("The download engine gave an unreadable answer ({e}). Try again.") })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -238,7 +293,8 @@ pub async fn download(
         .arg("--print")
         .arg("after_move:DONE|%(filepath)s");
 
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start the download engine: {e}"))?;
+    children::adopt(&child);
     // Depending on its mode yt-dlp writes progress to stdout or stderr, so
     // both are read line by line into one queue.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -313,5 +369,35 @@ pub async fn download(
     if !status.success() {
         return Err(classify(&other_output));
     }
-    done_path.ok_or_else(|| YtError::Other { message: "yt-dlp finished without reporting a file.".into() })
+    done_path.ok_or_else(|| YtError::Other { message: "The download ended without a file. Try again.".into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(stderr: &str) -> String {
+        match classify(stderr) {
+            YtError::Other { message } => message,
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn errors_are_put_in_plain_words() {
+        assert_eq!(
+            message("WARNING: x\nERROR: [youtube] abcdefghijk: Video unavailable"),
+            "This video is not available on YouTube. It may have been removed or made private."
+        );
+        assert!(message("ERROR: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>")
+            .starts_with("Could not reach YouTube."));
+        assert_eq!(message("ERROR: [youtube] abcdefghijk: Something new happened"), "Something new happened");
+        assert_eq!(message("ERROR: Something else"), "Something else");
+    }
+
+    #[test]
+    fn sign_in_requests_are_recognised() {
+        let e = classify("ERROR: [youtube] abcdefghijk: Sign in to confirm you're not a bot.");
+        assert!(matches!(e, YtError::SignInRequired));
+    }
 }

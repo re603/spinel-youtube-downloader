@@ -59,6 +59,10 @@ type Job = {
   path: string | null;
   size: number | null;
   error: string | null;
+  /** The failure was YouTube asking for sign-in. */
+  needsSignIn: boolean;
+  /** Already retried once after updating the download engine. */
+  retried: boolean;
 };
 
 const TOOL_NAMES: Record<string, string> = {
@@ -90,7 +94,9 @@ export default function App() {
   const [ready, setReady] = createSignal(false);
   const [signedIn, setSignedIn] = createSignal(false);
   const [settings, setSettings] = createStore<Settings>({ ...DEFAULT_SETTINGS });
+  const [settingsLoaded, setSettingsLoaded] = createSignal(false);
   const [showSettings, setShowSettings] = createSignal(false);
+  const [note, setNote] = createSignal<string | null>(null);
   const [link, setLink] = createSignal("");
   const [linkProblem, setLinkProblem] = createSignal<string | null>(null);
   const [offer, setOffer] = createSignal<string | null>(null);
@@ -113,11 +119,28 @@ export default function App() {
   const patchList = (url: string, patch: Partial<PlaylistView>) =>
     setList((p) => (p && p.url === url ? { ...p, ...patch } : p));
 
+  function flash(text: string) {
+    setNote(text);
+    setTimeout(() => setNote((n) => (n === text ? null : n)), 6000);
+  }
+
+  /** Installs a newer download engine if there is one. True when it did. */
+  async function refreshEngine() {
+    try {
+      const updated = await api.updateEngine();
+      if (updated) flash("Download engine updated");
+      return updated;
+    } catch {
+      return false; // offline, or the update could not be fetched: carry on with what is there
+    }
+  }
+
   async function prepare() {
     setSetupError(null);
     try {
       await api.ensureTools();
       setReady(true);
+      refreshEngine();
       const p = preview();
       if (p && !p.analysis) analyse(p.url);
       const l = list();
@@ -151,6 +174,7 @@ export default function App() {
         if (p?.needsSignIn) analyse(p.url);
         const l = list();
         if (l?.needsSignIn) loadPlaylist(l.url);
+        jobs.filter((j) => j.state === "failed" && j.needsSignIn).forEach((j) => run(j.key));
       }),
       await api.onProgress((p) => {
         setJobs((j) => j.key === p.job && ACTIVE.includes(j.state), {
@@ -176,7 +200,18 @@ export default function App() {
     onCleanup(() => off.forEach((f) => f()));
     getName().then(setAppName);
     api.signedIn().then(setSignedIn);
-    api.getSettings().then((s) => setSettings(s));
+    api.getSettings().then((s) => {
+      setSettings(s);
+      setSettingsLoaded(true);
+    });
+    // The web view's own menu (Reload, Inspect) has no place in the finished app.
+    if (import.meta.env.PROD) {
+      const block = (e: MouseEvent) => {
+        if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+      };
+      document.addEventListener("contextmenu", block);
+      onCleanup(() => document.removeEventListener("contextmenu", block));
+    }
     checkClipboard();
     prepare();
   });
@@ -238,7 +273,7 @@ export default function App() {
 
   // ------------------------------------------------------------ one video
 
-  async function analyse(url: string) {
+  async function analyse(url: string, again = false) {
     patchPreview(url, { error: null, needsSignIn: false });
     try {
       const analysis = await api.analyze(url);
@@ -252,7 +287,11 @@ export default function App() {
     } catch (e) {
       const err = asYtError(e);
       if (err.kind === "sign_in_required") patchPreview(url, { needsSignIn: true });
-      else if (err.kind === "other") patchPreview(url, { error: err.message });
+      else if (err.kind === "other") {
+        // YouTube changes often; a newer download engine may be the cure.
+        if (!again && (await refreshEngine())) return analyse(url, true);
+        patchPreview(url, { error: err.message });
+      }
     }
   }
 
@@ -310,7 +349,7 @@ export default function App() {
     if (ready()) loadPlaylist(url);
   }
 
-  async function loadPlaylist(url: string) {
+  async function loadPlaylist(url: string, again = false) {
     patchList(url, { error: null, needsSignIn: false });
     try {
       const data = await api.playlist(url);
@@ -318,7 +357,10 @@ export default function App() {
     } catch (e) {
       const err = asYtError(e);
       if (err.kind === "sign_in_required") patchList(url, { needsSignIn: true });
-      else if (err.kind === "other") patchList(url, { error: err.message });
+      else if (err.kind === "other") {
+        if (!again && (await refreshEngine())) return loadPlaylist(url, true);
+        patchList(url, { error: err.message });
+      }
     }
   }
 
@@ -374,6 +416,8 @@ export default function App() {
         path: null,
         size: null,
         error: null,
+        needsSignIn: false,
+        retried: false,
       }),
     );
     setJobs((all) => [...fresh, ...all]);
@@ -383,18 +427,36 @@ export default function App() {
   async function run(key: string) {
     const job = jobs.find((j) => j.key === key);
     if (!job) return;
-    setJobs((j) => j.key === key, { state: "queued", downloaded: 0, speed: null, eta: null, fraction: null, error: null });
+    setJobs((j) => j.key === key, {
+      state: "queued",
+      downloaded: 0,
+      speed: null,
+      eta: null,
+      fraction: null,
+      error: null,
+      needsSignIn: false,
+    });
     try {
       const done = await api.download({ ...job.request, job: key });
       setJobs((j) => j.key === key, { state: "done", path: done.path, size: done.size });
     } catch (e) {
       const err = asYtError(e);
       if (err.kind === "cancelled") setJobs((j) => j.key === key, { state: "cancelled" });
-      else
+      else if (err.kind === "sign_in_required")
         setJobs((j) => j.key === key, {
           state: "failed",
-          error: err.kind === "sign_in_required" ? "YouTube asked for sign-in. Sign in, then try again." : err.message,
+          needsSignIn: true,
+          error: signedIn()
+            ? "YouTube did not accept the saved sign-in. Sign in again."
+            : "YouTube wants you to sign in for this video.",
         });
+      else {
+        if (!job.retried) {
+          setJobs((j) => j.key === key, { retried: true });
+          if (await refreshEngine()) return run(key);
+        }
+        setJobs((j) => j.key === key, { state: "failed", error: err.message });
+      }
     }
   }
 
@@ -432,9 +494,13 @@ export default function App() {
 
   const SignInNotice = (props: { what: string }) => (
     <>
-      <span class="grow">YouTube wants you to sign in before it will show this {props.what}.</span>
+      <span class="grow">
+        {signedIn()
+          ? `YouTube did not accept the saved sign-in for this ${props.what}. It may have run out: sign in again.`
+          : `YouTube wants you to sign in before it will show this ${props.what}.`}
+      </span>
       <button class="primary" onClick={() => api.signIn()}>
-        Sign in to YouTube
+        {signedIn() ? "Sign in again" : "Sign in to YouTube"}
       </button>
     </>
   );
@@ -444,6 +510,9 @@ export default function App() {
       <header class="top">
         <h1>{appName()}</h1>
         <div class="account">
+          <Show when={note()}>
+            <span class="note">{note()}</span>
+          </Show>
           <Show when={signedIn()}>
             <span class="dot" /> Signed in
           </Show>
@@ -490,6 +559,19 @@ export default function App() {
             <span class="offer-link">{text().replace(/^https?:\/\/(www\.)?/, "")}</span>
           </button>
         )}
+      </Show>
+
+      <Show when={signedIn() && settingsLoaded() && !settings.account_note_seen}>
+        <section class="card notice">
+          <div class="grow">
+            <strong>You are signed in to YouTube.</strong>
+            <p class="muted">
+              Downloading a lot while signed in can get an account flagged. If you download often, a second account
+              is the safer choice. You can sign out in settings.
+            </p>
+          </div>
+          <button onClick={() => update({ account_note_seen: true })}>Got it</button>
+        </section>
       </Show>
 
       <Show when={setup() || setupError()}>
@@ -731,6 +813,11 @@ export default function App() {
                         </button>
                       </Match>
                       <Match when={true}>
+                        <Show when={job.state === "failed" && job.needsSignIn}>
+                          <button class="inline" onClick={() => api.signIn()}>
+                            Sign in
+                          </button>
+                        </Show>
                         <button class="icon" title="Try again" onClick={() => run(job.key)}>
                           <Icon name="retry" />
                         </button>

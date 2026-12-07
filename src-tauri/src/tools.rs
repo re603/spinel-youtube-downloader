@@ -1,4 +1,5 @@
-//! Fetches the external tools (yt-dlp, JavaScript runtime) on first launch.
+//! Fetches the external tools (yt-dlp, JavaScript runtime, ffmpeg) on first
+//! launch and keeps yt-dlp up to date.
 //! Tools come only from their official release pages, over HTTPS, and are
 //! checked against a SHA-256 before they are put in place.
 
@@ -10,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
 const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const YTDLP_SUMS_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
@@ -26,6 +28,7 @@ const DENO_SHA256: &str = "924397800533d3eb0ed0c889b20ad70e18b970d93acd8135bc043
 // against this hash, which was computed from the zip after verifying the
 // zip against the SHA-256 published with the release.
 const FFMPEG_VERSION: &str = "9.1";
+const DENO_VERSION: &str = "2.9.8";
 const FFMPEG_ZIP_URL: &str =
     "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip";
 const FFMPEG_ENTRY_SUFFIX: &str = "/bin/ffmpeg.exe";
@@ -58,8 +61,42 @@ pub fn ffmpeg_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(tools_dir(app)?.join("ffmpeg.exe"))
 }
 
-pub fn ffmpeg_version() -> &'static str {
-    FFMPEG_VERSION
+#[derive(Serialize)]
+pub struct Versions {
+    ytdlp: String,
+    ffmpeg: &'static str,
+    runtime: &'static str,
+}
+
+/// Versions of the tools, for the settings panel.
+pub async fn versions(app: &AppHandle) -> Result<Versions, String> {
+    let out = tokio::process::Command::new(ytdlp_path(app)?)
+        .args(["--ignore-config", "--no-update", "--version"])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Versions {
+        ytdlp: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        ffmpeg: FFMPEG_VERSION,
+        runtime: DENO_VERSION,
+    })
+}
+
+/// Stores a file compressed on disk with Windows' own transparent
+/// compression for programs (the same one Windows uses for its own files).
+/// ffmpeg and Deno shrink to about 40 % and start just as fast. Best effort.
+async fn compact(path: &Path) {
+    let _ = tokio::process::Command::new("compact.exe")
+        .args(["/c", "/exe:lzx"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .await;
 }
 
 async fn range(client: &reqwest::Client, url: &str, spec: String) -> Result<reqwest::Response, String> {
@@ -230,6 +267,7 @@ async fn download(
     tool: &str,
     url: &str,
     dest: &Path,
+    announce: bool,
 ) -> Result<(PathBuf, String), String> {
     let mut resp = client
         .get(url)
@@ -253,14 +291,16 @@ async fn download(
         hasher.update(&chunk);
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
         received += chunk.len() as u64;
-        if received - last_emit >= 256 * 1024 {
+        if announce && received - last_emit >= 256 * 1024 {
             last_emit = received;
             let _ = app.emit("setup-progress", SetupProgress { tool, received, total });
         }
     }
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
-    let _ = app.emit("setup-progress", SetupProgress { tool, received, total });
+    if announce {
+        let _ = app.emit("setup-progress", SetupProgress { tool, received, total });
+    }
     Ok((part, hex(&hasher.finalize())))
 }
 
@@ -278,8 +318,9 @@ pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
     tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     let ytdlp = ytdlp_path(app)?;
     let deno = deno_path(app)?;
-    // Left over from versions that used QuickJS.
+    // Left over from versions that used QuickJS, and from a yt-dlp update.
     let _ = tokio::fs::remove_file(dir.join("qjs.exe")).await;
+    let _ = tokio::fs::remove_file(dir.join("yt-dlp.old.exe")).await;
     let ffmpeg = ffmpeg_path(app)?;
     if ytdlp.exists() && deno.exists() && ffmpeg.exists() {
         return Ok(false);
@@ -297,6 +338,7 @@ pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
         let (part, got) =
             download_zip_entry(app, &client, "ffmpeg", FFMPEG_ZIP_URL, FFMPEG_ENTRY_SUFFIX, &ffmpeg).await?;
         install(&part, &ffmpeg, &got, FFMPEG_SHA256, "ffmpeg").await?;
+        compact(&ffmpeg).await;
     }
 
     if !deno.exists() {
@@ -304,28 +346,78 @@ pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
         let (part, got) =
             download_zip_entry(app, &client, "JavaScript runtime", DENO_ZIP_URL, "deno.exe", &deno).await?;
         install(&part, &deno, &got, DENO_SHA256, "The JavaScript runtime").await?;
+        compact(&deno).await;
     }
 
     if !ytdlp.exists() {
         starting("yt-dlp");
-        let sums = client
-            .get(YTDLP_SUMS_URL)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| format!("Could not download the yt-dlp checksums: {}", e.without_url()))?
-            .text()
-            .await
-            .map_err(|e| e.to_string())?;
-        let want = sums
-            .lines()
-            .find_map(|l| {
-                let (hash, name) = l.split_once(char::is_whitespace)?;
-                (name.trim().trim_start_matches('*') == "yt-dlp.exe").then(|| hash.to_string())
-            })
-            .ok_or("The yt-dlp checksum list has no entry for yt-dlp.exe.")?;
-        let (part, got) = download(app, &client, "yt-dlp", YTDLP_URL, &ytdlp).await?;
+        let want = latest_ytdlp_hash(&client).await?;
+        let (part, got) = download(app, &client, "yt-dlp", YTDLP_URL, &ytdlp, true).await?;
         install(&part, &ytdlp, &got, &want, "yt-dlp").await?;
     }
+    Ok(true)
+}
+
+/// SHA-256 of the newest yt-dlp.exe, from the checksum list of the latest release.
+async fn latest_ytdlp_hash(client: &reqwest::Client) -> Result<String, String> {
+    let sums = client
+        .get(YTDLP_SUMS_URL)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Could not download the yt-dlp checksums: {}", e.without_url()))?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    sums.lines()
+        .find_map(|l| {
+            let (hash, name) = l.split_once(char::is_whitespace)?;
+            (name.trim().trim_start_matches('*') == "yt-dlp.exe").then(|| hash.to_string())
+        })
+        .ok_or_else(|| "The yt-dlp checksum list has no entry for yt-dlp.exe.".to_string())
+}
+
+/// Replaces yt-dlp with the newest release when it differs from the one
+/// installed. Returns `true` when a new version was put in place. Unless
+/// `force` is set, the check is skipped if one ran in the last ten minutes.
+pub async fn update_ytdlp(app: &AppHandle, force: bool) -> Result<bool, String> {
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    let _one_at_a_time = RUNNING.lock().await;
+    if !force && LAST.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+        return Ok(false);
+    }
+    let ytdlp = ytdlp_path(app)?;
+    if !ytdlp.exists() {
+        return Ok(false);
+    }
+    let client = client()?;
+    let want = latest_ytdlp_hash(&client).await?;
+    let current = ytdlp.clone();
+    let have = tokio::task::spawn_blocking(move || std::fs::read(current).map(|b| hex(&Sha256::digest(&b))))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    *LAST.lock().unwrap() = Some(Instant::now());
+    if have.eq_ignore_ascii_case(&want) {
+        return Ok(false);
+    }
+    let (part, got) = download(app, &client, "yt-dlp", YTDLP_URL, &ytdlp, false).await?;
+    if !got.eq_ignore_ascii_case(&want) {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err("The yt-dlp update failed its checksum and was not installed.".into());
+    }
+    // A running program cannot be overwritten on Windows, but it can be
+    // renamed: downloads in progress keep using the old file.
+    let old = ytdlp.with_file_name("yt-dlp.old.exe");
+    let _ = tokio::fs::remove_file(&old).await;
+    tokio::fs::rename(&ytdlp, &old).await.map_err(|e| e.to_string())?;
+    if let Err(e) = tokio::fs::rename(&part, &ytdlp).await {
+        let _ = tokio::fs::rename(&old, &ytdlp).await;
+        return Err(e.to_string());
+    }
+    let _ = tokio::fs::remove_file(&old).await;
     Ok(true)
 }

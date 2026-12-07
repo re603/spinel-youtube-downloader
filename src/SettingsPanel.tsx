@@ -1,4 +1,4 @@
-import { createResource, For, onCleanup, onMount, Show } from "solid-js";
+import { createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { api, type Settings } from "./api";
 import { Icon } from "./icons";
 
@@ -29,6 +29,20 @@ function Choice<T extends string>(props: {
 
 export function SettingsPanel(props: Props) {
   const [folder, { refetch }] = createResource(() => api.downloadDir());
+
+  const [versions, { refetch: refetchVersions }] = createResource(() => api.toolVersions().catch(() => null));
+  const [updateState, setUpdateState] = createSignal<"idle" | "checking" | "current" | "updated" | "failed">("idle");
+
+  async function checkForUpdates() {
+    setUpdateState("checking");
+    try {
+      const updated = await api.updateEngine(true);
+      setUpdateState(updated ? "updated" : "current");
+      if (updated) refetchVersions();
+    } catch {
+      setUpdateState("failed");
+    }
+  }
 
   async function changeFolder() {
     const picked = await api.pickFolder();
@@ -128,13 +142,43 @@ export function SettingsPanel(props: Props) {
                 when={props.signedIn}
                 fallback="Not signed in. Needed only for videos YouTube will not show otherwise."
               >
-                Signed in. Downloading a lot while signed in can get an account flagged; a second account is safer.
+                Signed in. Heavy downloading can get an account flagged; a second account is safer.
               </Show>
             </div>
           </div>
           <Show when={props.signedIn} fallback={<button onClick={() => api.signIn()}>Sign in</button>}>
             <button onClick={() => api.signOut()}>Sign out</button>
           </Show>
+        </div>
+
+        <div class="setting">
+          <div class="grow">
+            <div class="name">Download engine</div>
+            <div class="muted">
+              <Show when={versions()} fallback={"\u00a0"}>
+                {(v) => (
+                  <>
+                    yt-dlp {v().ytdlp} · ffmpeg {v().ffmpeg} · Deno {v().runtime}
+                  </>
+                )}
+              </Show>
+              <Show when={updateState() !== "idle"}>
+                {" · "}
+                {
+                  {
+                    checking: "Checking…",
+                    current: "Up to date",
+                    updated: "Updated just now",
+                    failed: "Could not check. Is the internet connection working?",
+                    idle: "",
+                  }[updateState()]
+                }
+              </Show>
+            </div>
+          </div>
+          <button onClick={checkForUpdates} disabled={updateState() === "checking"}>
+            Check for updates
+          </button>
         </div>
       </section>
     </div>

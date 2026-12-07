@@ -78,6 +78,9 @@ const on =
 
 export const api = {
   ensureTools: () => invoke<boolean>("ensure_tools"),
+  /** Installs a newer download engine if there is one; true when it did. */
+  updateEngine: (force = false) => invoke<boolean>("update_engine", { force }),
+  toolVersions: () => invoke<{ ytdlp: string; ffmpeg: string; runtime: string }>("tool_versions"),
   signedIn: () => invoke<boolean>("signed_in"),
   signIn: () => invoke<void>("sign_in"),
   signOut: () => invoke<void>("sign_out"),
