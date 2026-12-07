@@ -727,6 +727,42 @@ fn cancel_download(engine: State<'_, Engine>, job: String) {
     }
 }
 
+/// Saves only the video's thumbnail picture, as a JPG in the download
+/// folder. Tries YouTube's largest size first. Returns the file's path.
+#[tauri::command]
+async fn save_thumbnail(app: AppHandle, engine: State<'_, Engine>, id: String, title: String) -> Result<String, String> {
+    if id.len() != 11 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("This link does not lead to a YouTube video.".into());
+    }
+    let settings = engine.settings.lock().unwrap().clone();
+    let client = reqwest::Client::builder()
+        .user_agent("ytdl-desktop")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut picture = None;
+    for size in ["maxresdefault", "sddefault", "hqdefault"] {
+        let found = client.get(format!("https://i.ytimg.com/vi/{id}/{size}.jpg")).send().await;
+        match found.and_then(|r| r.error_for_status()) {
+            Ok(response) => {
+                picture = Some(response.bytes().await.map_err(|e| e.without_url().to_string())?);
+                break;
+            }
+            // A size that does not exist answers "not found": try the next one.
+            Err(e) if e.status().is_some() => continue,
+            Err(_) => return Err("Could not reach YouTube. Check your internet connection, then try again.".into()),
+        }
+    }
+    let picture = picture.ok_or("This video has no thumbnail to save.")?;
+    let dir = download_dir(&app, &settings)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create the download folder: {e}"))?;
+    let base = safe_name(if title.trim().is_empty() { &id } else { &title });
+    let path = PathBuf::from(format!("{}.jpg", free_stem(&dir, &base, "jpg").display()));
+    std::fs::write(&path, picture)
+        .map_err(|_| "Could not write to the download folder. Choose another folder in settings.".to_string())?;
+    Ok(path.display().to_string())
+}
+
 /// Opens the folder that holds a finished file, with the file selected.
 #[tauri::command]
 fn show_file(path: String) -> Result<(), String> {
@@ -794,6 +830,7 @@ pub fn run() {
             playlist,
             download,
             cancel_download,
+            save_thumbnail,
             show_file,
             open_file
         ])

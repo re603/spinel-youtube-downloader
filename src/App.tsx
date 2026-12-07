@@ -34,6 +34,8 @@ type Preview = {
   analysis: Analysis | null;
   error: string | null;
   needsSignIn: boolean;
+  /** Saving only the thumbnail: nothing yet, in progress, the saved file, or what went wrong. */
+  thumb: { state: "idle" | "saving" } | { state: "saved"; path: string } | { state: "failed"; message: string };
 };
 
 type PlaylistView = {
@@ -253,6 +255,7 @@ export default function App() {
       analysis: null,
       error: null,
       needsSignIn: false,
+      thumb: { state: "idle" },
     });
     api
       .quickInfo(watchUrl(parsed.id))
@@ -299,6 +302,20 @@ export default function App() {
         if (!again && (await refreshEngine())) return analyse(url, true);
         patchPreview(url, { error: err.message });
       }
+    }
+  }
+
+  /** Saves only the picture, without the video. Works before the qualities are known. */
+  async function saveThumbnail() {
+    const p = preview();
+    if (!p || p.thumb.state === "saving") return;
+    if (p.thumb.state === "saved") return void api.showFile(p.thumb.path);
+    patchPreview(p.url, { thumb: { state: "saving" } });
+    try {
+      const path = await api.saveThumbnail(p.id, p.title);
+      patchPreview(p.url, { thumb: { state: "saved", path } });
+    } catch (e) {
+      patchPreview(p.url, { thumb: { state: "failed", message: String(e) } });
     }
   }
 
@@ -503,13 +520,13 @@ export default function App() {
         />
         Audio only
       </label>
-      <label class="toggle" title="Also saves the video's picture as a JPG next to the file">
+      <label class="toggle" title="Also saves the thumbnail picture as a JPG next to each downloaded file">
         <input
           type="checkbox"
           checked={settings.save_thumbnail}
           onChange={(e) => update({ save_thumbnail: e.currentTarget.checked })}
         />
-        Save thumbnail
+        With thumbnail
       </label>
     </div>
   );
@@ -671,7 +688,32 @@ export default function App() {
         {(p) => (
           <section class="card preview">
             <div class="preview-row">
-            <img class="thumb" src={thumbnail(p().id)} alt="" />
+            <div class="thumb-col">
+              <img class="thumb" src={thumbnail(p().id)} alt="" />
+              <button
+                class="ghost thumb-save"
+                classList={{ problem: p().thumb.state === "failed" }}
+                title={
+                  p().thumb.state === "saved"
+                    ? "Shows the saved picture in its folder"
+                    : p().thumb.state === "failed"
+                      ? (p().thumb as { message: string }).message
+                      : "Saves only the thumbnail picture as a JPG, without the video"
+                }
+                disabled={p().thumb.state === "saving"}
+                onClick={saveThumbnail}
+              >
+                <Icon name={p().thumb.state === "saved" ? "folder" : "image"} />
+                {
+                  {
+                    idle: "Save thumbnail",
+                    saving: "Saving…",
+                    saved: "Saved · show in folder",
+                    failed: "Could not save · try again",
+                  }[p().thumb.state]
+                }
+              </button>
+            </div>
             <div class="info">
               <div class="title" classList={{ skeleton: !p().title }}>
                 {p().title || " "}
