@@ -89,7 +89,7 @@ fn base_command(app: &AppHandle, cookies: Option<&CookieFile>) -> Result<Command
     let mut cmd = Command::new(tools::ytdlp_path(app)?);
     cmd.arg("--no-js-runtimes")
         .arg("--js-runtimes")
-        .arg(format!("quickjs:{}", tools::qjs_path(app)?.display()))
+        .arg(format!("deno:{}", tools::deno_path(app)?.display()))
         .arg("--ignore-config")
         .arg("--no-update")
         .arg("--encoding")
@@ -109,6 +109,18 @@ fn base_command(app: &AppHandle, cookies: Option<&CookieFile>) -> Result<Command
 /// Returns yt-dlp's full JSON description of one video, both parsed and as
 /// the raw bytes (kept so a download can start without analysing again).
 pub async fn video_info(app: &AppHandle, url: &str) -> Result<(serde_json::Value, Vec<u8>), YtError> {
+    match video_info_once(app, url).await {
+        // While signed in, YouTube now and then refuses one request among
+        // several at once; the same request passes a moment later.
+        Err(YtError::SignInRequired) if auth::is_signed_in(app) => {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            video_info_once(app, url).await
+        }
+        other => other,
+    }
+}
+
+async fn video_info_once(app: &AppHandle, url: &str) -> Result<(serde_json::Value, Vec<u8>), YtError> {
     let cookies = CookieFile::create(app)?;
     let mut cmd = base_command(app, cookies.as_ref())?;
     cmd.arg("--no-playlist").arg("-J").arg("--").arg(url);
@@ -125,11 +137,31 @@ pub async fn video_info(app: &AppHandle, url: &str) -> Result<(serde_json::Value
     Ok((value, out.stdout))
 }
 
+/// Lists a playlist without analysing each video (fast).
+pub async fn playlist_info(app: &AppHandle, url: &str) -> Result<serde_json::Value, YtError> {
+    let cookies = CookieFile::create(app)?;
+    let mut cmd = base_command(app, cookies.as_ref())?;
+    cmd.arg("--flat-playlist").arg("-J").arg("--").arg(url);
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+    drop(cookies);
+    if !out.status.success() {
+        return Err(classify(&String::from_utf8_lossy(&out.stderr)));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| YtError::Other { message: format!("Unreadable yt-dlp output: {e}") })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
+    /// Analysing the link (playlist items and stale analyses).
+    Preparing,
     Downloading,
     Merging,
+    Converting,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,14 +174,15 @@ pub struct Progress {
     pub speed: Option<f64>,
     /// Seconds left for the stream being fetched.
     pub eta: Option<f64>,
+    /// 0.0–1.0 while converting.
+    pub fraction: Option<f64>,
 }
 
 pub struct DownloadJob<'a> {
     /// File holding the JSON from `video_info`.
     pub info_json: &'a std::path::Path,
-    /// yt-dlp format expression, e.g. "401+258".
-    pub formats: String,
-    pub container: &'a str,
+    /// What to fetch and how, e.g. ["-f", "401+258", "--merge-output-format", "mp4"].
+    pub args: Vec<String>,
     /// Destination without extension.
     pub output_stem: &'a std::path::Path,
     pub total: Option<u64>,
@@ -191,10 +224,7 @@ pub async fn download(
     let template = format!("{}.%(ext)s", job.output_stem.display().to_string().replace('%', "%%"));
     cmd.arg("--load-info-json")
         .arg(job.info_json)
-        .arg("-f")
-        .arg(&job.formats)
-        .arg("--merge-output-format")
-        .arg(job.container)
+        .args(&job.args)
         .arg("--ffmpeg-location")
         .arg(tools::ffmpeg_path(app)?)
         .arg("-o")
@@ -260,6 +290,7 @@ pub async fn download(
                     total: job.total,
                     speed,
                     eta,
+                    fraction: None,
                 });
             }
             Some("POST") => on_progress(Progress {
@@ -268,6 +299,7 @@ pub async fn download(
                 total: job.total,
                 speed: None,
                 eta: None,
+                fraction: None,
             }),
             Some("DONE") => done_path = Some(PathBuf::from(line["DONE|".len()..].to_string())),
             _ => {

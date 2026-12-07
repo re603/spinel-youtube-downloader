@@ -1,18 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type Choice = {
-  resolution: number;
-  video_id: string;
-  audio_id: string | null;
-  vcodec: "av1" | "vp9" | "h264" | "other";
-  acodec: "opus" | "aac" | "other" | null;
-  fps: number;
-  hdr: boolean;
-  container: string;
-  size: number | null;
-  needs_conversion: boolean;
-};
+export type Offer = { resolution: number; detail: string; size: number | null; converts: boolean };
+export type AudioOffer = { detail: string; size: number | null };
 
 export type Analysis = {
   id: string;
@@ -20,19 +10,55 @@ export type Analysis = {
   channel: string;
   duration: number | null;
   elapsed_ms: number;
-  choices: Choice[];
+  video: Offer[];
+  video_editor: Offer[];
+  audio: AudioOffer | null;
+  audio_editor: AudioOffer | null;
 };
+
+export type PlaylistEntry = { id: string; title: string; duration: number | null };
+export type Playlist = { title: string; entries: PlaylistEntry[] };
+
+export type Stage = "preparing" | "downloading" | "merging" | "converting";
 
 export type Progress = {
   job: string;
-  stage: "downloading" | "merging";
+  stage: Stage;
   downloaded: number;
   total: number | null;
   speed: number | null;
   eta: number | null;
+  fraction: number | null;
 };
 
+export type JobInfo = { job: string; title: string; label: string; detail: string; total: number | null };
+
 export type SetupProgress = { tool: string; received: number; total: number | null };
+
+export type Settings = {
+  download_dir: string | null;
+  default_resolution: "highest" | "last";
+  last_resolution: number | null;
+  hdr: boolean;
+  audio_format: "original" | "mp3" | "wav";
+  prores: boolean;
+  editor: boolean;
+  audio_only: boolean;
+  save_thumbnail: boolean;
+  account_note_seen: boolean;
+};
+
+export type Request = {
+  job: string;
+  id: string;
+  url: string;
+  resolution: number | null;
+  editor: boolean;
+  audio_only: boolean;
+  thumbnail: boolean;
+  folder: string | null;
+  index: number | null;
+};
 
 export type YtError =
   | { kind: "sign_in_required" }
@@ -45,28 +71,40 @@ export function asYtError(e: unknown): YtError {
   return { kind: "other", message: String(e) };
 }
 
+const on =
+  <T>(event: string) =>
+  (fn: (payload: T) => void): Promise<UnlistenFn> =>
+    listen<T>(event, (e) => fn(e.payload));
+
 export const api = {
   ensureTools: () => invoke<boolean>("ensure_tools"),
   signedIn: () => invoke<boolean>("signed_in"),
   signIn: () => invoke<void>("sign_in"),
   signOut: () => invoke<void>("sign_out"),
+  getSettings: () => invoke<Settings>("get_settings"),
+  setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
+  downloadDir: () => invoke<string>("current_download_dir"),
+  pickFolder: () => invoke<string | null>("pick_folder"),
   quickInfo: (url: string) => invoke<{ title: string; channel: string }>("quick_info", { url }),
-  analyze: (url: string) => invoke<Analysis>("analyze", { url, editor: false, hdr: false }),
-  download: (job: string, id: string, resolution: number) =>
-    invoke<{ path: string; choice: Choice }>("download", { job, id, resolution, editor: false, hdr: false }),
+  analyze: (url: string) => invoke<Analysis>("analyze", { url }),
+  playlist: (url: string) => invoke<Playlist>("playlist", { url }),
+  download: (request: Request) => invoke<{ path: string; size: number }>("download", { request }),
   cancel: (job: string) => invoke<void>("cancel_download", { job }),
   showFile: (path: string) => invoke<void>("show_file", { path }),
   openFile: (path: string) => invoke<void>("open_file", { path }),
-  onSetup: (fn: (p: SetupProgress) => void): Promise<UnlistenFn> =>
-    listen<SetupProgress>("setup-progress", (e) => fn(e.payload)),
-  onAuth: (fn: (signedIn: boolean) => void): Promise<UnlistenFn> =>
-    listen<boolean>("auth-changed", (e) => fn(e.payload)),
-  onProgress: (fn: (p: Progress) => void): Promise<UnlistenFn> =>
-    listen<Progress>("download-progress", (e) => fn(e.payload)),
+  onSetup: on<SetupProgress>("setup-progress"),
+  onAuth: on<boolean>("auth-changed"),
+  onProgress: on<Progress>("download-progress"),
+  onJobInfo: on<JobInfo>("job-info"),
 };
 
-/** Extracts the video id from the usual YouTube link shapes. */
-export function videoId(text: string): string | null {
+export type Link =
+  | { kind: "video"; id: string; playlist: string | null }
+  | { kind: "playlist"; playlist: string }
+  | { kind: "other" };
+
+/** Recognises the usual YouTube link shapes. */
+export function parseLink(text: string): Link | null {
   const t = text.trim();
   if (!t || /\s/.test(t)) return null;
   let url: URL;
@@ -77,13 +115,22 @@ export function videoId(text: string): string | null {
   }
   const host = url.hostname.replace(/^(www|m|music)\./, "");
   const ok = (id: string | null | undefined) => (id && /^[\w-]{11}$/.test(id) ? id : null);
-  if (host === "youtu.be") return ok(url.pathname.slice(1).split("/")[0]);
-  if (host !== "youtube.com" && host !== "youtube-nocookie.com") return null;
-  if (url.pathname === "/watch") return ok(url.searchParams.get("v"));
-  const m = url.pathname.match(/^\/(?:shorts|embed|live|v)\/([\w-]{11})/);
-  return m ? m[1] : null;
+  // Mixes ("RD…") and the personal lists are endless or private: not playlists to download.
+  const list = url.searchParams.get("list");
+  const playlist = list && /^(PL|UU|FL|OL|LL)[\w-]{10,}$/.test(list) && list !== "LL" ? list : null;
+  let id: string | null = null;
+  if (host === "youtu.be") id = ok(url.pathname.slice(1).split("/")[0]);
+  else if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    if (url.pathname === "/watch") id = ok(url.searchParams.get("v"));
+    else id = url.pathname.match(/^\/(?:shorts|embed|live|v)\/([\w-]{11})/)?.[1] ?? null;
+  } else return /\w\.\w/.test(t) ? { kind: "other" } : null;
+  if (id) return { kind: "video", id, playlist };
+  if (playlist) return { kind: "playlist", playlist };
+  return { kind: "other" };
 }
 
+export const watchUrl = (id: string) => `https://www.youtube.com/watch?v=${id}`;
+export const playlistUrl = (id: string) => `https://www.youtube.com/playlist?list=${id}`;
 export const thumbnail = (id: string) => `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
 
 export function formatSize(bytes: number | null | undefined): string {
@@ -102,11 +149,4 @@ export function formatClock(seconds: number | null | undefined): string {
   return h ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
 }
 
-const CODEC_NAMES = { av1: "AV1", vp9: "VP9", h264: "H.264", other: "" } as const;
-
-/** "AV1 · 60 fps · MP4 · 327 MB" */
-export function describe(c: Choice): string {
-  return [CODEC_NAMES[c.vcodec], `${c.fps} fps`, c.hdr ? "HDR" : "", c.container.toUpperCase(), formatSize(c.size)]
-    .filter(Boolean)
-    .join(" · ");
-}
+export const joinDots = (...parts: (string | null | undefined | false)[]) => parts.filter(Boolean).join(" · ");

@@ -207,14 +207,39 @@ fn best_audio<'a>(formats: &'a [Format], want: Option<AudioCodec>) -> Option<&'a
         .filter(|f| want.is_none_or(|w| f.audio_codec() == w))
         .max_by_key(|f| {
             (
-                // YouTube's own quality tier, then surround over stereo,
-                // then codec (Opus, AAC, others), then bitrate.
+                // Stereo before surround (surround tracks play and import
+                // less reliably), then YouTube's own quality tier, then
+                // codec (Opus, AAC, others), then bitrate.
+                f.audio_channels.unwrap_or(2) <= 2,
                 (f.quality.unwrap_or(0.0) * 10.0).round() as i64,
-                f.audio_channels.unwrap_or(2),
                 f.audio_codec(),
                 f.kbps(),
             )
         })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioChoice {
+    pub audio_id: String,
+    pub acodec: AudioCodec,
+    /// Extension of the stream as YouTube serves it ("webm", "m4a").
+    pub ext: String,
+    pub kbps: u64,
+    pub size: Option<u64>,
+}
+
+/// The audio stream for an audio-only download. `prefer_aac` asks for
+/// YouTube's own AAC stream (editors import it); otherwise the best one.
+pub fn choose_audio(formats: &[Format], prefer_aac: bool) -> Option<AudioChoice> {
+    let aac = if prefer_aac { best_audio(formats, Some(AudioCodec::Aac)) } else { None };
+    let f = aac.or_else(|| best_audio(formats, None))?;
+    Some(AudioChoice {
+        audio_id: f.format_id.clone(),
+        acodec: f.audio_codec(),
+        ext: f.ext.clone(),
+        kbps: f.kbps(),
+        size: f.size(),
+    })
 }
 
 fn container(video: &Format, audio: Option<&Format>) -> &'static str {
@@ -322,8 +347,8 @@ mod tests {
         let c = choose(&fixture("4k60"), None, Options::default()).unwrap();
         assert_eq!((c.resolution, c.video_id.as_str(), c.fps), (2160, "401", 60));
         assert_eq!(c.vcodec, VideoCodec::Av1);
-        // 5.1 AAC is YouTube's top audio tier here; AV1 + AAC fits MP4.
-        assert_eq!(c.audio_id.as_deref(), Some("258"));
+        // Stereo Opus is preferred over the 5.1 tracks; AV1 + Opus fits MP4.
+        assert_eq!(c.audio_id.as_deref(), Some("251"));
         assert_eq!(c.container, "mp4");
         assert!(!c.needs_conversion);
     }
@@ -374,6 +399,19 @@ mod tests {
             let id = c.audio_id.unwrap();
             assert!(!id.ends_with("-drc") && id != "773", "{id}");
         }
+    }
+
+    #[test]
+    fn audio_only_takes_best_or_aac() {
+        let f = vec![
+            a("251", "webm", "opus", 130.0, 3.0),
+            a("140", "m4a", "mp4a.40.2", 129.0, 3.0),
+            a("251-drc", "webm", "opus", 130.0, 3.0),
+        ];
+        assert_eq!(choose_audio(&f, false).unwrap().audio_id, "251");
+        assert_eq!(choose_audio(&f, true).unwrap().audio_id, "140");
+        // No AAC at all: fall back to the best stream.
+        assert_eq!(choose_audio(&f[..1], true).unwrap().acodec, AudioCodec::Opus);
     }
 
     #[test]

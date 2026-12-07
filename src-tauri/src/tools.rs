@@ -13,10 +13,13 @@ const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/downlo
 const YTDLP_SUMS_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
-// QuickJS-NG publishes no checksum file, so the version and its hash are pinned.
-const QJS_URL: &str =
-    "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe";
-const QJS_SHA256: &str = "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7";
+// JavaScript runtime for yt-dlp: Deno, one pinned release. The release zip
+// was checked against the SHA-256 published with it; the hash below is of
+// the deno.exe inside. (QuickJS is 50 times smaller but takes 12-18 s to
+// analyse a link where Deno takes about 5 s.)
+const DENO_ZIP_URL: &str =
+    "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip";
+const DENO_SHA256: &str = "924397800533d3eb0ed0c889b20ad70e18b970d93acd8135bc043f425e528266";
 
 // ffmpeg: one pinned release build. Only `ffmpeg.exe` is fetched out of the
 // release zip (with HTTP range requests), and the extracted file is checked
@@ -47,8 +50,8 @@ pub fn ytdlp_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(tools_dir(app)?.join("yt-dlp.exe"))
 }
 
-pub fn qjs_path(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(tools_dir(app)?.join("qjs.exe"))
+pub fn deno_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(tools_dir(app)?.join("deno.exe"))
 }
 
 pub fn ffmpeg_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -66,9 +69,9 @@ async fn range(client: &reqwest::Client, url: &str, spec: String) -> Result<reqw
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Could not download ffmpeg: {}", e.without_url()))?;
+        .map_err(|e| format!("Could not download a tool: {}", e.without_url()))?;
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err("The ffmpeg download server did not accept a partial download.".into());
+        return Err("The download server did not accept a partial download.".into());
     }
     Ok(resp)
 }
@@ -274,9 +277,11 @@ pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
     let dir = tools_dir(app)?;
     tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     let ytdlp = ytdlp_path(app)?;
-    let qjs = qjs_path(app)?;
+    let deno = deno_path(app)?;
+    // Left over from versions that used QuickJS.
+    let _ = tokio::fs::remove_file(dir.join("qjs.exe")).await;
     let ffmpeg = ffmpeg_path(app)?;
-    if ytdlp.exists() && qjs.exists() && ffmpeg.exists() {
+    if ytdlp.exists() && deno.exists() && ffmpeg.exists() {
         return Ok(false);
     }
     let client = client()?;
@@ -294,10 +299,11 @@ pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
         install(&part, &ffmpeg, &got, FFMPEG_SHA256, "ffmpeg").await?;
     }
 
-    if !qjs.exists() {
+    if !deno.exists() {
         starting("JavaScript runtime");
-        let (part, got) = download(app, &client, "JavaScript runtime", QJS_URL, &qjs).await?;
-        install(&part, &qjs, &got, QJS_SHA256, "The JavaScript runtime").await?;
+        let (part, got) =
+            download_zip_entry(app, &client, "JavaScript runtime", DENO_ZIP_URL, "deno.exe", &deno).await?;
+        install(&part, &deno, &got, DENO_SHA256, "The JavaScript runtime").await?;
     }
 
     if !ytdlp.exists() {

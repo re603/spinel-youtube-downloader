@@ -1,4 +1,4 @@
-import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import { createStore } from "solid-js/store";
 import { getName } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -6,21 +6,28 @@ import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   api,
   asYtError,
-  describe,
   formatClock,
   formatSize,
+  joinDots,
+  parseLink,
+  playlistUrl,
   thumbnail,
-  videoId,
+  watchUrl,
   type Analysis,
-  type Choice,
+  type Playlist,
+  type Request,
+  type Settings,
   type SetupProgress,
 } from "./api";
 import { Icon } from "./icons";
+import { SettingsPanel } from "./SettingsPanel";
 import "./app.css";
 
 type Preview = {
   url: string;
   id: string;
+  /** Playlist this video link belongs to, if any. */
+  playlist: string | null;
   title: string;
   channel: string;
   analysis: Analysis | null;
@@ -28,16 +35,29 @@ type Preview = {
   needsSignIn: boolean;
 };
 
+type PlaylistView = {
+  url: string;
+  data: Playlist | null;
+  picked: Record<string, boolean>;
+  error: string | null;
+  needsSignIn: boolean;
+};
+
 type Job = {
   key: string;
-  id: string;
+  request: Omit<Request, "job">;
   title: string;
-  choice: Choice;
-  state: "queued" | "downloading" | "merging" | "done" | "failed" | "cancelled";
+  /** "1080p", "Audio", "Best" */
+  label: string;
+  detail: string;
+  total: number | null;
+  state: "queued" | "preparing" | "downloading" | "merging" | "converting" | "done" | "failed" | "cancelled";
   downloaded: number;
   speed: number | null;
   eta: number | null;
+  fraction: number | null;
   path: string | null;
+  size: number | null;
   error: string | null;
 };
 
@@ -47,24 +67,51 @@ const TOOL_NAMES: Record<string, string> = {
   "JavaScript runtime": "the script runtime",
 };
 
+const PLAYLIST_QUALITIES = [0, 2160, 1440, 1080, 720, 480, 360];
+const ACTIVE = ["queued", "preparing", "downloading", "merging", "converting"];
+
+const DEFAULT_SETTINGS: Settings = {
+  download_dir: null,
+  default_resolution: "highest",
+  last_resolution: null,
+  hdr: false,
+  audio_format: "original",
+  prores: false,
+  editor: false,
+  audio_only: false,
+  save_thumbnail: false,
+  account_note_seen: false,
+};
+
 export default function App() {
   const [appName, setAppName] = createSignal("");
   const [setup, setSetup] = createSignal<SetupProgress | null>(null);
   const [setupError, setSetupError] = createSignal<string | null>(null);
   const [ready, setReady] = createSignal(false);
   const [signedIn, setSignedIn] = createSignal(false);
+  const [settings, setSettings] = createStore<Settings>({ ...DEFAULT_SETTINGS });
+  const [showSettings, setShowSettings] = createSignal(false);
   const [link, setLink] = createSignal("");
   const [linkProblem, setLinkProblem] = createSignal<string | null>(null);
   const [offer, setOffer] = createSignal<string | null>(null);
   const [preview, setPreview] = createSignal<Preview | null>(null);
+  const [list, setList] = createSignal<PlaylistView | null>(null);
   const [resolution, setResolution] = createSignal<number | null>(null);
+  const [listQuality, setListQuality] = createSignal(0);
   const [jobs, setJobs] = createStore<Job[]>([]);
   let field!: HTMLInputElement;
   let seenClipboard = "";
   let jobCounter = 0;
 
+  function update(patch: Partial<Settings>) {
+    setSettings(patch);
+    api.setSettings({ ...settings }).catch(() => {});
+  }
+
   const patchPreview = (url: string, patch: Partial<Preview>) =>
     setPreview((p) => (p && p.url === url ? { ...p, ...patch } : p));
+  const patchList = (url: string, patch: Partial<PlaylistView>) =>
+    setList((p) => (p && p.url === url ? { ...p, ...patch } : p));
 
   async function prepare() {
     setSetupError(null);
@@ -73,6 +120,8 @@ export default function App() {
       setReady(true);
       const p = preview();
       if (p && !p.analysis) analyse(p.url);
+      const l = list();
+      if (l && !l.data) loadPlaylist(l.url);
     } catch (e) {
       setSetupError(String(e));
     }
@@ -84,11 +133,12 @@ export default function App() {
     try {
       text = (await readText()).trim();
     } catch {
-      return; // clipboard holds something other than text
+      return; // the clipboard holds something other than text
     }
     if (!text || text === seenClipboard) return;
     seenClipboard = text;
-    setOffer(videoId(text) && text !== link().trim() ? text : null);
+    const parsed = parseLink(text);
+    setOffer(parsed && parsed.kind !== "other" && text !== link().trim() ? text : null);
   }
 
   onMount(async () => {
@@ -96,14 +146,28 @@ export default function App() {
       await api.onSetup(setSetup),
       await api.onAuth((yes) => {
         setSignedIn(yes);
+        if (!yes) return;
         const p = preview();
-        if (yes && p?.needsSignIn) analyse(p.url);
+        if (p?.needsSignIn) analyse(p.url);
+        const l = list();
+        if (l?.needsSignIn) loadPlaylist(l.url);
       }),
       await api.onProgress((p) => {
-        setJobs(
-          (j) => j.key === p.job && (j.state === "queued" || j.state === "downloading" || j.state === "merging"),
-          { state: p.stage, downloaded: p.downloaded, speed: p.speed, eta: p.eta },
-        );
+        setJobs((j) => j.key === p.job && ACTIVE.includes(j.state), {
+          state: p.stage,
+          downloaded: p.downloaded,
+          speed: p.speed,
+          eta: p.eta,
+          fraction: p.fraction,
+        });
+      }),
+      await api.onJobInfo((info) => {
+        setJobs((j) => j.key === info.job, {
+          title: info.title,
+          label: info.label,
+          detail: info.detail,
+          total: info.total,
+        });
       }),
       await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
         if (focused) checkClipboard();
@@ -112,102 +176,48 @@ export default function App() {
     onCleanup(() => off.forEach((f) => f()));
     getName().then(setAppName);
     api.signedIn().then(setSignedIn);
+    api.getSettings().then((s) => setSettings(s));
     checkClipboard();
     prepare();
   });
 
+  // ------------------------------------------------------------ link field
+
   function useLink(text: string) {
     setLink(text);
     setOffer(null);
-    const trimmed = text.trim();
-    if (!trimmed) {
-      setLinkProblem(null);
-      setPreview(null);
-      return;
-    }
-    const id = videoId(trimmed);
-    if (!id) {
-      setPreview(null);
-      setLinkProblem(
-        /[?&]list=|\/playlist/.test(trimmed)
-          ? "Playlist links are not supported yet. Paste the link of a single video."
-          : /^https?:\/\/|\w\.\w/.test(trimmed)
-            ? "This does not look like a YouTube video link."
-            : null,
-      );
-      return;
-    }
     setLinkProblem(null);
+    const trimmed = text.trim();
+    const parsed = parseLink(trimmed);
+    if (!parsed || parsed.kind === "other") {
+      setPreview(null);
+      setList(null);
+      if (parsed) setLinkProblem("This does not look like a YouTube video or playlist link.");
+      return;
+    }
+    if (parsed.kind === "playlist") {
+      setPreview(null);
+      openPlaylist(parsed.playlist);
+      return;
+    }
+    setList(null);
     if (preview()?.url === trimmed) return;
-    setPreview({ url: trimmed, id, title: "", channel: "", analysis: null, error: null, needsSignIn: false });
+    setPreview({
+      url: trimmed,
+      id: parsed.id,
+      playlist: parsed.playlist,
+      title: "",
+      channel: "",
+      analysis: null,
+      error: null,
+      needsSignIn: false,
+    });
     api
-      .quickInfo(trimmed)
+      .quickInfo(watchUrl(parsed.id))
       .then((q) => patchPreview(trimmed, { title: q.title, channel: q.channel }))
       .catch(() => {});
     if (ready()) analyse(trimmed);
   }
-
-  async function analyse(url: string) {
-    patchPreview(url, { error: null, needsSignIn: false });
-    try {
-      const analysis = await api.analyze(url);
-      if (preview()?.url !== url) return;
-      patchPreview(url, { analysis, title: analysis.title, channel: analysis.channel });
-      setResolution(analysis.choices[0]?.resolution ?? null);
-    } catch (e) {
-      const err = asYtError(e);
-      if (err.kind === "sign_in_required") patchPreview(url, { needsSignIn: true });
-      else if (err.kind === "other") patchPreview(url, { error: err.message });
-    }
-  }
-
-  const chosen = () => preview()?.analysis?.choices.find((c) => c.resolution === resolution()) ?? null;
-
-  function startDownload() {
-    const p = preview();
-    const choice = chosen();
-    if (!p?.analysis || !choice) return;
-    const job: Job = {
-      key: `job-${++jobCounter}`,
-      id: p.analysis.id,
-      title: p.analysis.title,
-      choice,
-      state: "queued",
-      downloaded: 0,
-      speed: null,
-      eta: null,
-      path: null,
-      error: null,
-    };
-    setJobs((list) => [job, ...list]);
-    run(job.key);
-    setPreview(null);
-    setLink("");
-    field.focus();
-  }
-
-  async function run(key: string) {
-    const job = jobs.find((j) => j.key === key);
-    if (!job) return;
-    setJobs((j) => j.key === key, { state: "queued", downloaded: 0, speed: null, eta: null, error: null });
-    try {
-      const done = await api.download(key, job.id, job.choice.resolution);
-      setJobs((j) => j.key === key, { state: "done", path: done.path, speed: null, eta: null });
-    } catch (e) {
-      const err = asYtError(e);
-      if (err.kind === "cancelled") setJobs((j) => j.key === key, { state: "cancelled" });
-      else
-        setJobs((j) => j.key === key, {
-          state: "failed",
-          error:
-            err.kind === "sign_in_required"
-              ? "YouTube asked for sign-in. Sign in, then try again."
-              : err.message,
-        });
-    }
-  }
-
-  const removeJob = (key: string) => setJobs((list) => list.filter((j) => j.key !== key));
 
   async function pasteFromClipboard() {
     try {
@@ -218,28 +228,229 @@ export default function App() {
     field.focus();
   }
 
-  const percent = (done: number, total: number | null) =>
-    total ? Math.min(100, (done / total) * 100) : 0;
+  function reset() {
+    setPreview(null);
+    setList(null);
+    setLink("");
+    setLinkProblem(null);
+    field.focus();
+  }
+
+  // ------------------------------------------------------------ one video
+
+  async function analyse(url: string) {
+    patchPreview(url, { error: null, needsSignIn: false });
+    try {
+      const analysis = await api.analyze(url);
+      if (preview()?.url !== url) return;
+      patchPreview(url, { analysis, title: analysis.title, channel: analysis.channel });
+      const available = analysis.video.map((o) => o.resolution);
+      const last = settings.last_resolution;
+      setResolution(
+        settings.default_resolution === "last" && last && available.includes(last) ? last : (available[0] ?? null),
+      );
+    } catch (e) {
+      const err = asYtError(e);
+      if (err.kind === "sign_in_required") patchPreview(url, { needsSignIn: true });
+      else if (err.kind === "other") patchPreview(url, { error: err.message });
+    }
+  }
+
+  const offers = () => {
+    const a = preview()?.analysis;
+    return a ? (settings.editor ? a.video_editor : a.video) : [];
+  };
+  const chosen = () => offers().find((o) => o.resolution === resolution()) ?? offers()[0] ?? null;
+  const audioOffer = () => {
+    const a = preview()?.analysis;
+    return a ? (settings.editor ? a.audio_editor : a.audio) : null;
+  };
+  const summary = () => {
+    if (settings.audio_only) {
+      const a = audioOffer();
+      return a ? joinDots(a.detail, formatSize(a.size)) : "This video has no audio.";
+    }
+    const c = chosen();
+    if (!c) return "";
+    return joinDots(c.detail, c.converts ? "converted after download" : formatSize(c.size));
+  };
+
+  function startDownload() {
+    const p = preview();
+    if (!p?.analysis) return;
+    const c = chosen();
+    const audio = settings.audio_only;
+    if (audio ? !audioOffer() : !c) return;
+    enqueue({
+      request: {
+        id: p.analysis.id,
+        url: watchUrl(p.analysis.id),
+        resolution: audio ? null : c!.resolution,
+        editor: settings.editor,
+        audio_only: audio,
+        thumbnail: settings.save_thumbnail,
+        folder: null,
+        index: null,
+      },
+      title: p.analysis.title,
+      label: audio ? "Audio" : `${c!.resolution}p`,
+      detail: audio ? audioOffer()!.detail : c!.detail,
+      total: audio ? audioOffer()!.size : c!.size,
+    });
+    reset();
+  }
+
+  // ------------------------------------------------------------ playlists
+
+  function openPlaylist(id: string) {
+    const url = playlistUrl(id);
+    setPreview(null);
+    if (list()?.url === url) return;
+    setList({ url, data: null, picked: {}, error: null, needsSignIn: false });
+    if (ready()) loadPlaylist(url);
+  }
+
+  async function loadPlaylist(url: string) {
+    patchList(url, { error: null, needsSignIn: false });
+    try {
+      const data = await api.playlist(url);
+      patchList(url, { data, picked: Object.fromEntries(data.entries.map((e) => [e.id, true])) });
+    } catch (e) {
+      const err = asYtError(e);
+      if (err.kind === "sign_in_required") patchList(url, { needsSignIn: true });
+      else if (err.kind === "other") patchList(url, { error: err.message });
+    }
+  }
+
+  const pickedCount = createMemo(() => {
+    const l = list();
+    return l?.data ? l.data.entries.filter((e) => l.picked[e.id]).length : 0;
+  });
+
+  const togglePick = (id: string) => setList((l) => l && { ...l, picked: { ...l.picked, [id]: !l.picked[id] } });
+  const pickAll = (value: boolean) =>
+    setList((l) => l && { ...l, picked: Object.fromEntries((l.data?.entries ?? []).map((e) => [e.id, value])) });
+
+  function startPlaylist() {
+    const l = list();
+    if (!l?.data) return;
+    const quality = listQuality();
+    const audio = settings.audio_only;
+    const picked = l.data.entries.map((e, i) => ({ e, i })).filter(({ e }) => l.picked[e.id]);
+    enqueue(
+      ...picked.map(({ e, i }) => ({
+        request: {
+          id: e.id,
+          url: watchUrl(e.id),
+          resolution: audio || !quality ? null : quality,
+          editor: settings.editor,
+          audio_only: audio,
+          thumbnail: settings.save_thumbnail,
+          folder: l.data!.title,
+          index: i + 1,
+        },
+        title: e.title,
+        label: audio ? "Audio" : quality ? `${quality}p` : "Best",
+        detail: "",
+        total: null,
+      })),
+    );
+    reset();
+  }
+
+  // ------------------------------------------------------------ queue
+
+  /** Adds the jobs on top of the list, in the given order, and starts them in that order. */
+  function enqueue(...added: Pick<Job, "request" | "title" | "label" | "detail" | "total">[]) {
+    const fresh = added.map(
+      (job): Job => ({
+        ...job,
+        key: `job-${++jobCounter}`,
+        state: "queued",
+        downloaded: 0,
+        speed: null,
+        eta: null,
+        fraction: null,
+        path: null,
+        size: null,
+        error: null,
+      }),
+    );
+    setJobs((all) => [...fresh, ...all]);
+    fresh.forEach((job) => run(job.key));
+  }
+
+  async function run(key: string) {
+    const job = jobs.find((j) => j.key === key);
+    if (!job) return;
+    setJobs((j) => j.key === key, { state: "queued", downloaded: 0, speed: null, eta: null, fraction: null, error: null });
+    try {
+      const done = await api.download({ ...job.request, job: key });
+      setJobs((j) => j.key === key, { state: "done", path: done.path, size: done.size });
+    } catch (e) {
+      const err = asYtError(e);
+      if (err.kind === "cancelled") setJobs((j) => j.key === key, { state: "cancelled" });
+      else
+        setJobs((j) => j.key === key, {
+          state: "failed",
+          error: err.kind === "sign_in_required" ? "YouTube asked for sign-in. Sign in, then try again." : err.message,
+        });
+    }
+  }
+
+  const removeJob = (key: string) => setJobs((all) => all.filter((j) => j.key !== key));
+  const failed = () => jobs.filter((j) => j.state === "failed");
+  const finished = () => jobs.filter((j) => j.state === "done" || j.state === "cancelled");
+  const percent = (done: number, total: number | null) => (total ? Math.min(100, (done / total) * 100) : 0);
+
+  // ------------------------------------------------------------ pieces
+
+  const Toggles = () => (
+    <div class="toggles">
+      <label class="toggle" title="Makes files that Adobe Premiere and other editors import directly">
+        <input type="checkbox" checked={settings.editor} onChange={(e) => update({ editor: e.currentTarget.checked })} />
+        Editor-friendly
+      </label>
+      <label class="toggle" title="Saves only the sound">
+        <input
+          type="checkbox"
+          checked={settings.audio_only}
+          onChange={(e) => update({ audio_only: e.currentTarget.checked })}
+        />
+        Audio only
+      </label>
+      <label class="toggle" title="Also saves the video's picture as a JPG next to the file">
+        <input
+          type="checkbox"
+          checked={settings.save_thumbnail}
+          onChange={(e) => update({ save_thumbnail: e.currentTarget.checked })}
+        />
+        Save thumbnail
+      </label>
+    </div>
+  );
+
+  const SignInNotice = (props: { what: string }) => (
+    <>
+      <span class="grow">YouTube wants you to sign in before it will show this {props.what}.</span>
+      <button class="primary" onClick={() => api.signIn()}>
+        Sign in to YouTube
+      </button>
+    </>
+  );
 
   return (
     <main class="shell">
       <header class="top">
         <h1>{appName()}</h1>
-        <Show
-          when={signedIn()}
-          fallback={
-            <button class="ghost" onClick={() => api.signIn()}>
-              Sign in
-            </button>
-          }
-        >
-          <span class="account">
+        <div class="account">
+          <Show when={signedIn()}>
             <span class="dot" /> Signed in
-            <button class="ghost" onClick={() => api.signOut()}>
-              Sign out
-            </button>
-          </span>
-        </Show>
+          </Show>
+          <button class="icon" title="Settings" onClick={() => setShowSettings(true)}>
+            <Icon name="settings" />
+          </button>
+        </div>
       </header>
 
       <div class="linkbox" classList={{ invalid: !!linkProblem() }}>
@@ -261,7 +472,7 @@ export default function App() {
             </button>
           }
         >
-          <button class="icon" title="Clear" onClick={() => (useLink(""), field.focus())}>
+          <button class="icon" title="Clear" onClick={reset}>
             <Icon name="close" />
           </button>
         </Show>
@@ -287,9 +498,9 @@ export default function App() {
             when={!setupError()}
             fallback={
               <>
-                <div>
+                <div class="grow">
                   <strong>Setting up did not finish.</strong>
-                  <p class="muted">{setupError()}</p>
+                  <p class="muted">{setupError()} Check your internet connection.</p>
                 </div>
                 <button class="primary" onClick={prepare}>
                   Try again
@@ -320,32 +531,35 @@ export default function App() {
                 {p().title || " "}
               </div>
               <div class="muted">
-                {[p().channel, formatClock(p().analysis?.duration)].filter(Boolean).join(" · ") || " "}
+                {joinDots(p().channel, formatClock(p().analysis?.duration)) || " "}
+                <Show when={p().playlist}>
+                  {" · "}
+                  <a class="textlink" onClick={() => openPlaylist(p().playlist!)}>
+                    Download the whole playlist
+                  </a>
+                </Show>
               </div>
               <div class="actions">
                 <Switch>
                   <Match when={p().needsSignIn}>
-                    <span class="grow">YouTube wants you to sign in before it will show this video.</span>
-                    <button class="primary" onClick={() => api.signIn()}>
-                      Sign in to YouTube
-                    </button>
+                    <SignInNotice what="video" />
                   </Match>
                   <Match when={p().error}>
                     <span class="grow problem">{p().error}</span>
                     <button onClick={() => analyse(p().url)}>Try again</button>
                   </Match>
                   <Match when={p().analysis}>
-                    <select
-                      class="quality"
-                      value={resolution() ?? ""}
-                      onChange={(e) => setResolution(Number(e.currentTarget.value))}
-                    >
-                      <For each={p().analysis!.choices}>
-                        {(c) => <option value={c.resolution}>{c.resolution}p</option>}
-                      </For>
-                    </select>
-                    <span class="muted grow">{chosen() ? describe(chosen()!) : ""}</span>
-                    <button class="primary" onClick={startDownload}>
+                    <Show when={!settings.audio_only}>
+                      <select
+                        class="quality"
+                        value={chosen()?.resolution ?? ""}
+                        onChange={(e) => setResolution(Number(e.currentTarget.value))}
+                      >
+                        <For each={offers()}>{(o) => <option value={o.resolution}>{o.resolution}p</option>}</For>
+                      </select>
+                    </Show>
+                    <span class="muted grow summary">{summary()}</span>
+                    <button class="primary" onClick={startDownload} disabled={settings.audio_only && !audioOffer()}>
                       <Icon name="download" /> Download
                     </button>
                   </Match>
@@ -357,39 +571,126 @@ export default function App() {
                   </Match>
                 </Switch>
               </div>
+              <Show when={p().analysis}>
+                <Toggles />
+              </Show>
             </div>
           </section>
         )}
+      </Show>
+
+      <Show when={list()}>
+        {(l) => (
+          <section class="card playlist">
+            <Switch>
+              <Match when={l().needsSignIn}>
+                <SignInNotice what="playlist" />
+              </Match>
+              <Match when={l().error}>
+                <span class="grow problem">{l().error}</span>
+                <button onClick={() => loadPlaylist(l().url)}>Try again</button>
+              </Match>
+              <Match when={l().data}>
+                <div class="playlist-head">
+                  <div class="grow">
+                    <div class="title">{l().data!.title}</div>
+                    <div class="muted">
+                      {pickedCount()} of {l().data!.entries.length} videos selected ·{" "}
+                      <a class="textlink" onClick={() => pickAll(pickedCount() === 0)}>
+                        {pickedCount() === 0 ? "Select all" : "Select none"}
+                      </a>
+                    </div>
+                  </div>
+                  <Show when={!settings.audio_only}>
+                    <select
+                      class="quality"
+                      value={listQuality()}
+                      onChange={(e) => setListQuality(Number(e.currentTarget.value))}
+                      title="A video that does not have this quality gets its own highest"
+                    >
+                      <For each={PLAYLIST_QUALITIES}>{(q) => <option value={q}>{q ? `${q}p` : "Best"}</option>}</For>
+                    </select>
+                  </Show>
+                  <button class="primary" onClick={startPlaylist} disabled={pickedCount() === 0}>
+                    <Icon name="download" /> Download {pickedCount()}
+                  </button>
+                </div>
+                <Toggles />
+                <div class="entries">
+                  <For each={l().data!.entries}>
+                    {(e, i) => (
+                      <label class="entry">
+                        <input type="checkbox" checked={!!l().picked[e.id]} onChange={() => togglePick(e.id)} />
+                        <span class="muted num">{i() + 1}</span>
+                        <span class="grow ellipsis">{e.title}</span>
+                        <span class="muted">{formatClock(e.duration)}</span>
+                      </label>
+                    )}
+                  </For>
+                </div>
+              </Match>
+              <Match when={true}>
+                <span class="spinner" />
+                <span class="muted grow">{ready() ? "Reading the playlist…" : "Waiting for setup to finish…"}</span>
+              </Match>
+            </Switch>
+          </section>
+        )}
+      </Show>
+
+      <Show when={failed().length > 1 || finished().length > 1}>
+        <div class="queue-tools">
+          <Show when={failed().length > 1}>
+            <span class="problem">{failed().length} downloads failed</span>
+            <a class="textlink" onClick={() => failed().forEach((j) => run(j.key))}>
+              Try them again
+            </a>
+          </Show>
+          <span class="grow" />
+          <Show when={finished().length > 1}>
+            <a class="textlink" onClick={() => setJobs((all) => all.filter((j) => j.state !== "done" && j.state !== "cancelled"))}>
+              Clear finished
+            </a>
+          </Show>
+        </div>
       </Show>
 
       <section class="queue">
         <Show
           when={jobs.length}
           fallback={
-            <Show when={!preview() && !setup() && !setupError()}>
+            <Show when={!preview() && !list() && !setup() && !setupError()}>
               <p class="empty">Your downloads will appear here.</p>
             </Show>
           }
         >
           <For each={jobs}>
             {(job) => {
-              const active = () => job.state === "queued" || job.state === "downloading" || job.state === "merging";
+              const active = () => ACTIVE.includes(job.state);
               return (
                 <article class="job" classList={{ [job.state]: true }}>
-                  <img class="thumb small" src={thumbnail(job.id)} alt="" />
+                  <img class="thumb small" src={thumbnail(job.request.id)} alt="" />
                   <div class="info">
                     <div class="title">{job.title}</div>
                     <div class="muted status">
-                      <span class="chip">{job.choice.resolution}p</span>
+                      <span class="chip">{job.label}</span>
                       <Switch>
-                        <Match when={job.state === "queued"}>Waiting for a free slot…</Match>
+                        <Match when={job.state === "queued"}>Waiting…</Match>
+                        <Match when={job.state === "preparing"}>Finding the available qualities…</Match>
                         <Match when={job.state === "downloading"}>
-                          {formatSize(job.downloaded)} of {formatSize(job.choice.size)}
-                          {job.speed ? ` · ${formatSize(job.speed)}/s` : ""}
-                          {job.eta ? ` · ${formatClock(job.eta)} left` : ""}
+                          {joinDots(
+                            job.total
+                              ? `${formatSize(job.downloaded)} of ${formatSize(job.total)}`
+                              : formatSize(job.downloaded),
+                            job.speed ? `${formatSize(job.speed)}/s` : "",
+                            job.eta ? `${formatClock(job.eta)} left` : "",
+                          )}
                         </Match>
                         <Match when={job.state === "merging"}>Finishing…</Match>
-                        <Match when={job.state === "done"}>Done · {describe(job.choice)}</Match>
+                        <Match when={job.state === "converting"}>
+                          Converting for editors… {Math.round((job.fraction ?? 0) * 100)}%
+                        </Match>
+                        <Match when={job.state === "done"}>{joinDots("Done", job.detail, formatSize(job.size))}</Match>
                         <Match when={job.state === "cancelled"}>Cancelled</Match>
                         <Match when={job.state === "failed"}>
                           <span class="problem">{job.error}</span>
@@ -397,8 +698,17 @@ export default function App() {
                       </Switch>
                     </div>
                     <Show when={active()}>
-                      <div class="bar" classList={{ busy: job.state !== "downloading" }}>
-                        <div style={{ width: `${percent(job.downloaded, job.choice.size)}%` }} />
+                      <div
+                        class="bar"
+                        classList={{
+                          busy: job.state !== "converting" && (job.state !== "downloading" || !job.total),
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: `${job.state === "converting" ? (job.fraction ?? 0) * 100 : percent(job.downloaded, job.total)}%`,
+                          }}
+                        />
                       </div>
                     </Show>
                   </div>
@@ -436,6 +746,15 @@ export default function App() {
           </For>
         </Show>
       </section>
+
+      <Show when={showSettings()}>
+        <SettingsPanel
+          settings={settings}
+          update={update}
+          signedIn={signedIn()}
+          onClose={() => setShowSettings(false)}
+        />
+      </Show>
     </main>
   );
 }

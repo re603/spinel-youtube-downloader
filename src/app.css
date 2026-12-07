@@ -470,3 +470,211 @@ select.quality {
   border-radius: 5px;
   border: 2px solid var(--bg);
 }
+
+/* Options under the quality picker */
+
+.toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.toggle:hover {
+  color: var(--fg);
+}
+
+input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  cursor: pointer;
+  flex: none;
+}
+
+.textlink {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.textlink:hover {
+  text-decoration-color: var(--fg);
+}
+
+.summary,
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Playlist */
+
+.playlist {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  min-height: 0;
+  flex: 0 1 auto;
+}
+
+.playlist > .spinner {
+  align-self: center;
+}
+
+.playlist-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.playlist .title {
+  font-size: 15px;
+}
+
+.playlist .toggles {
+  margin-top: 0;
+}
+
+.entries {
+  overflow-y: auto;
+  max-height: 232px;
+  min-height: 60px;
+  border-top: 1px solid var(--line);
+  margin: 0 -14px -14px;
+  padding: 6px 8px;
+}
+
+.entry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.entry:hover {
+  background: var(--panel-2);
+}
+
+.entry .num {
+  width: 22px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.queue-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  margin: -2px 4px -4px;
+}
+
+/* Settings */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 10;
+}
+
+.sheet {
+  width: 100%;
+  max-width: 560px;
+  max-height: 100%;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 6px 18px 10px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
+}
+
+.sheet header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0 4px;
+}
+
+.sheet h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.setting {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 11px 0;
+  border-top: 1px solid var(--line);
+}
+
+.setting .name {
+  font-weight: 600;
+}
+
+.setting .muted {
+  font-size: 12.5px;
+}
+
+.segmented {
+  display: flex;
+  flex: none;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 2px;
+}
+
+.segmented button {
+  background: none;
+  border: none;
+  border-radius: 6px;
+  padding: 5px 11px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.segmented button.on {
+  background: var(--panel);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+input.switch {
+  width: 18px;
+  height: 18px;
+}
+
+.small-note {
+  font-size: 12px;
+  color: var(--muted);
+}
