@@ -846,8 +846,8 @@ input.switch {
 
 .side-actions {
   display: flex;
-  flex-direction: column-reverse;
-  justify-content: center;
+  flex-direction: column;
+  justify-content: flex-end;
   align-self: stretch;
   gap: 8px;
   flex: none;
