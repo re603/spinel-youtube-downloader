@@ -281,18 +281,27 @@ pub async fn ensure(app: &AppHandle) -> Result<bool, String> {
     }
     let client = client()?;
 
+    // Announce each tool before its first byte arrives, so the interface can
+    // show "Setting up…" straight away.
+    let starting = |tool: &str| {
+        let _ = app.emit("setup-progress", SetupProgress { tool, received: 0, total: None });
+    };
+
     if !ffmpeg.exists() {
+        starting("ffmpeg");
         let (part, got) =
             download_zip_entry(app, &client, "ffmpeg", FFMPEG_ZIP_URL, FFMPEG_ENTRY_SUFFIX, &ffmpeg).await?;
         install(&part, &ffmpeg, &got, FFMPEG_SHA256, "ffmpeg").await?;
     }
 
     if !qjs.exists() {
+        starting("JavaScript runtime");
         let (part, got) = download(app, &client, "JavaScript runtime", QJS_URL, &qjs).await?;
         install(&part, &qjs, &got, QJS_SHA256, "The JavaScript runtime").await?;
     }
 
     if !ytdlp.exists() {
+        starting("yt-dlp");
         let sums = client
             .get(YTDLP_SUMS_URL)
             .send()

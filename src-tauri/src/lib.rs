@@ -5,10 +5,11 @@ mod ytdlp;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{Notify, Semaphore};
 
 use select::{Choice, Format, Options};
 use ytdlp::YtError;
@@ -21,9 +22,56 @@ struct Analysed {
     info_json: PathBuf,
 }
 
-#[derive(Default)]
+/// How many downloads run at the same time; the rest wait in the queue.
+const PARALLEL_DOWNLOADS: usize = 3;
+
 struct Engine {
     videos: Mutex<HashMap<String, Analysed>>,
+    /// Cancel signals of queued and running downloads, by job id.
+    jobs: Mutex<HashMap<String, Arc<Notify>>>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            videos: Mutex::default(),
+            jobs: Mutex::default(),
+            slots: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct QuickInfo {
+    title: String,
+    channel: String,
+}
+
+/// Title and channel from YouTube's oEmbed service: answers in a fraction of
+/// a second, so the preview can appear while the full analysis is running.
+#[tauri::command]
+async fn quick_info(url: String) -> Result<QuickInfo, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("ytdl-desktop")
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let body = client
+        .get("https://www.youtube.com/oembed")
+        .query(&[("url", url.as_str()), ("format", "json")])
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.without_url().to_string())?
+        .text()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    Ok(QuickInfo {
+        title: json["title"].as_str().unwrap_or_default().to_string(),
+        channel: json["author_name"].as_str().unwrap_or_default().to_string(),
+    })
 }
 
 #[tauri::command]
@@ -50,6 +98,7 @@ async fn sign_out(app: AppHandle) -> Result<(), String> {
 struct Analysis {
     id: String,
     title: String,
+    channel: String,
     duration: Option<f64>,
     elapsed_ms: u128,
     /// One entry per available resolution, highest first.
@@ -92,6 +141,7 @@ async fn analyze(
     Ok(Analysis {
         id,
         title,
+        channel: info["channel"].as_str().or(info["uploader"].as_str()).unwrap_or_default().to_string(),
         duration: info["duration"].as_f64(),
         elapsed_ms: started.elapsed().as_millis(),
         choices,
@@ -128,7 +178,7 @@ fn free_stem(dir: &Path, title: &str, label: &str, ext: &str) -> PathBuf {
 
 #[derive(Clone, Serialize)]
 struct DownloadEvent<'a> {
-    id: &'a str,
+    job: &'a str,
     #[serde(flatten)]
     progress: ytdlp::Progress,
 }
@@ -139,10 +189,33 @@ struct Downloaded {
     choice: Choice,
 }
 
+/// Removes the partial files a cancelled or failed download leaves behind.
+fn remove_leftovers(stem: &Path) {
+    let (Some(dir), Some(name)) = (stem.parent(), stem.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = file.strip_prefix(&prefix) else {
+            continue;
+        };
+        // "f399.mp4", "f399.mp4.part", "f251.webm.part-Frag3", "mp4.part", "temp.mp4" …
+        let stream_file = rest.starts_with('f') && rest[1..].chars().next().is_some_and(|c| c.is_ascii_digit());
+        if stream_file || rest.contains(".part") || rest.starts_with("temp.") || rest.ends_with(".ytdl") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[tauri::command]
 async fn download(
     app: AppHandle,
     engine: State<'_, Engine>,
+    job: String,
     id: String,
     resolution: Option<u32>,
     editor: bool,
@@ -155,38 +228,88 @@ async fn download(
             .ok_or_else(|| "This video has no downloadable video stream.".to_string())?;
         (video.title.clone(), choice, video.info_json.clone())
     };
-    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
-    let stem = free_stem(&dir, &title, &format!("{}p", choice.resolution), choice.container);
-    let formats = match &choice.audio_id {
-        Some(audio) => format!("{}+{audio}", choice.video_id),
-        None => choice.video_id.clone(),
-    };
-    let job = ytdlp::DownloadJob {
-        info_json: &info_json,
-        formats,
-        container: choice.container,
-        output_stem: &stem,
-        total: choice.size,
-    };
-    let path = ytdlp::download(&app, job, |progress| {
-        let _ = app.emit("download-progress", DownloadEvent { id: &id, progress });
-    })
-    .await?;
-    Ok(Downloaded { path: path.display().to_string(), choice })
+    let cancel = Arc::new(Notify::new());
+    engine.jobs.lock().unwrap().insert(job.clone(), cancel.clone());
+    let slots = engine.slots.clone();
+
+    let result = async {
+        // Wait for a free slot; the job shows as "queued" until then.
+        let _slot = tokio::select! {
+            slot = slots.acquire() => slot.map_err(|e| e.to_string())?,
+            _ = cancel.notified() => return Err(YtError::Cancelled),
+        };
+        let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+        let stem = free_stem(&dir, &title, &format!("{}p", choice.resolution), choice.container);
+        let formats = match &choice.audio_id {
+            Some(audio) => format!("{}+{audio}", choice.video_id),
+            None => choice.video_id.clone(),
+        };
+        let spec = ytdlp::DownloadJob {
+            info_json: &info_json,
+            formats,
+            container: choice.container,
+            output_stem: &stem,
+            total: choice.size,
+        };
+        let emit = |progress| {
+            let _ = app.emit("download-progress", DownloadEvent { job: &job, progress });
+        };
+        emit(ytdlp::Progress {
+            stage: ytdlp::Stage::Downloading,
+            downloaded: 0,
+            total: choice.size,
+            speed: None,
+            eta: None,
+        });
+        let done = ytdlp::download(&app, spec, cancel.clone(), emit).await;
+        if done.is_err() {
+            remove_leftovers(&stem);
+        }
+        done
+    }
+    .await;
+
+    engine.jobs.lock().unwrap().remove(&job);
+    Ok(Downloaded { path: result?.display().to_string(), choice })
+}
+
+/// Opens the folder that holds a finished file, with the file selected.
+#[tauri::command]
+fn show_file(path: String) -> Result<(), String> {
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+/// Opens a finished file in the default player.
+#[tauri::command]
+fn open_file(app: AppHandle, path: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_path(path, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_download(engine: State<'_, Engine>, job: String) {
+    if let Some(cancel) = engine.jobs.lock().unwrap().get(&job) {
+        cancel.notify_one();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(Engine::default())
         .invoke_handler(tauri::generate_handler![
             ensure_tools,
             signed_in,
             sign_in,
             sign_out,
+            quick_info,
             analyze,
-            download
+            download,
+            cancel_download,
+            show_file,
+            open_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running the application");

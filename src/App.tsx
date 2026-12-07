@@ -1,253 +1,441 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createStore } from "solid-js/store";
+import { getName } from "@tauri-apps/api/app";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { readText } from "@tauri-apps/plugin-clipboard-manager";
+import {
+  api,
+  asYtError,
+  describe,
+  formatClock,
+  formatSize,
+  thumbnail,
+  videoId,
+  type Analysis,
+  type Choice,
+  type SetupProgress,
+} from "./api";
+import { Icon } from "./icons";
 import "./app.css";
 
-type Choice = {
-  resolution: number;
-  video_id: string;
-  audio_id: string | null;
-  vcodec: string;
-  acodec: string | null;
-  fps: number;
-  hdr: boolean;
-  container: string;
-  size: number | null;
-  needs_conversion: boolean;
-};
-type Analysis = {
+type Preview = {
+  url: string;
   id: string;
   title: string;
-  duration: number | null;
-  elapsed_ms: number;
-  choices: Choice[];
+  channel: string;
+  analysis: Analysis | null;
+  error: string | null;
+  needsSignIn: boolean;
 };
-type Progress = {
+
+type Job = {
+  key: string;
   id: string;
-  stage: "downloading" | "merging";
+  title: string;
+  choice: Choice;
+  state: "queued" | "downloading" | "merging" | "done" | "failed" | "cancelled";
   downloaded: number;
-  total: number | null;
   speed: number | null;
   eta: number | null;
+  path: string | null;
+  error: string | null;
 };
-type YtError = { kind: "sign_in_required" } | { kind: "other"; message: string };
-type Setup = { tool: string; received: number; total: number | null };
 
-const mb = (bytes: number | null) => (bytes == null ? "?" : (bytes / 1048576).toFixed(1) + " MB");
+const TOOL_NAMES: Record<string, string> = {
+  ffmpeg: "the video tools",
+  "yt-dlp": "the download engine",
+  "JavaScript runtime": "the script runtime",
+};
 
-// Temporary engine-check screen. The real interface replaces it in milestone 2.
 export default function App() {
-  const [setup, setSetup] = createSignal<Setup | null>(null);
+  const [appName, setAppName] = createSignal("");
+  const [setup, setSetup] = createSignal<SetupProgress | null>(null);
+  const [setupError, setSetupError] = createSignal<string | null>(null);
   const [ready, setReady] = createSignal(false);
   const [signedIn, setSignedIn] = createSignal(false);
-  const [url, setUrl] = createSignal("");
-  const [editor, setEditor] = createSignal(false);
-  const [busy, setBusy] = createSignal(false);
-  const [result, setResult] = createSignal<Analysis | null>(null);
+  const [link, setLink] = createSignal("");
+  const [linkProblem, setLinkProblem] = createSignal<string | null>(null);
+  const [offer, setOffer] = createSignal<string | null>(null);
+  const [preview, setPreview] = createSignal<Preview | null>(null);
   const [resolution, setResolution] = createSignal<number | null>(null);
-  const [progress, setProgress] = createSignal<Progress | null>(null);
-  const [downloading, setDownloading] = createSignal(false);
-  const [saved, setSaved] = createSignal<string | null>(null);
-  const [error, setError] = createSignal<string | null>(null);
-  const [needSignIn, setNeedSignIn] = createSignal(false);
+  const [jobs, setJobs] = createStore<Job[]>([]);
+  let field!: HTMLInputElement;
+  let seenClipboard = "";
+  let jobCounter = 0;
 
-  onMount(async () => {
-    const offSetup = await listen<Setup>("setup-progress", (e) => setSetup(e.payload));
-    const offAuth = await listen<boolean>("auth-changed", (e) => {
-      setSignedIn(e.payload);
-      if (e.payload) setNeedSignIn(false);
-    });
-    const offProgress = await listen<Progress>("download-progress", (e) => setProgress(e.payload));
-    onCleanup(() => {
-      offSetup();
-      offAuth();
-      offProgress();
-    });
-    setSignedIn(await invoke<boolean>("signed_in"));
+  const patchPreview = (url: string, patch: Partial<Preview>) =>
+    setPreview((p) => (p && p.url === url ? { ...p, ...patch } : p));
+
+  async function prepare() {
+    setSetupError(null);
     try {
-      await invoke("ensure_tools");
+      await api.ensureTools();
       setReady(true);
+      const p = preview();
+      if (p && !p.analysis) analyse(p.url);
     } catch (e) {
-      setError(String(e));
+      setSetupError(String(e));
     }
     setSetup(null);
+  }
+
+  async function checkClipboard() {
+    let text = "";
+    try {
+      text = (await readText()).trim();
+    } catch {
+      return; // clipboard holds something other than text
+    }
+    if (!text || text === seenClipboard) return;
+    seenClipboard = text;
+    setOffer(videoId(text) && text !== link().trim() ? text : null);
+  }
+
+  onMount(async () => {
+    const off = [
+      await api.onSetup(setSetup),
+      await api.onAuth((yes) => {
+        setSignedIn(yes);
+        const p = preview();
+        if (yes && p?.needsSignIn) analyse(p.url);
+      }),
+      await api.onProgress((p) => {
+        setJobs(
+          (j) => j.key === p.job && (j.state === "queued" || j.state === "downloading" || j.state === "merging"),
+          { state: p.stage, downloaded: p.downloaded, speed: p.speed, eta: p.eta },
+        );
+      }),
+      await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+        if (focused) checkClipboard();
+      }),
+    ];
+    onCleanup(() => off.forEach((f) => f()));
+    getName().then(setAppName);
+    api.signedIn().then(setSignedIn);
+    checkClipboard();
+    prepare();
   });
 
-  function fail(e: unknown) {
-    const err = e as YtError;
-    if (err.kind === "sign_in_required") setNeedSignIn(true);
-    else setError(err.kind === "other" ? err.message : String(e));
+  function useLink(text: string) {
+    setLink(text);
+    setOffer(null);
+    const trimmed = text.trim();
+    if (!trimmed) {
+      setLinkProblem(null);
+      setPreview(null);
+      return;
+    }
+    const id = videoId(trimmed);
+    if (!id) {
+      setPreview(null);
+      setLinkProblem(
+        /[?&]list=|\/playlist/.test(trimmed)
+          ? "Playlist links are not supported yet. Paste the link of a single video."
+          : /^https?:\/\/|\w\.\w/.test(trimmed)
+            ? "This does not look like a YouTube video link."
+            : null,
+      );
+      return;
+    }
+    setLinkProblem(null);
+    if (preview()?.url === trimmed) return;
+    setPreview({ url: trimmed, id, title: "", channel: "", analysis: null, error: null, needsSignIn: false });
+    api
+      .quickInfo(trimmed)
+      .then((q) => patchPreview(trimmed, { title: q.title, channel: q.channel }))
+      .catch(() => {});
+    if (ready()) analyse(trimmed);
   }
 
-  async function analyze() {
-    if (!url().trim() || busy()) return;
-    setBusy(true);
-    setError(null);
-    setResult(null);
-    setSaved(null);
-    setProgress(null);
-    setNeedSignIn(false);
+  async function analyse(url: string) {
+    patchPreview(url, { error: null, needsSignIn: false });
     try {
-      const r = await invoke<Analysis>("analyze", { url: url().trim(), editor: editor(), hdr: false });
-      setResult(r);
-      setResolution(r.choices[0]?.resolution ?? null);
+      const analysis = await api.analyze(url);
+      if (preview()?.url !== url) return;
+      patchPreview(url, { analysis, title: analysis.title, channel: analysis.channel });
+      setResolution(analysis.choices[0]?.resolution ?? null);
     } catch (e) {
-      fail(e);
+      const err = asYtError(e);
+      if (err.kind === "sign_in_required") patchPreview(url, { needsSignIn: true });
+      else if (err.kind === "other") patchPreview(url, { error: err.message });
     }
-    setBusy(false);
   }
 
-  async function download() {
-    const r = result();
-    if (!r || downloading()) return;
-    setDownloading(true);
-    setError(null);
-    setSaved(null);
-    setProgress(null);
+  const chosen = () => preview()?.analysis?.choices.find((c) => c.resolution === resolution()) ?? null;
+
+  function startDownload() {
+    const p = preview();
+    const choice = chosen();
+    if (!p?.analysis || !choice) return;
+    const job: Job = {
+      key: `job-${++jobCounter}`,
+      id: p.analysis.id,
+      title: p.analysis.title,
+      choice,
+      state: "queued",
+      downloaded: 0,
+      speed: null,
+      eta: null,
+      path: null,
+      error: null,
+    };
+    setJobs((list) => [job, ...list]);
+    run(job.key);
+    setPreview(null);
+    setLink("");
+    field.focus();
+  }
+
+  async function run(key: string) {
+    const job = jobs.find((j) => j.key === key);
+    if (!job) return;
+    setJobs((j) => j.key === key, { state: "queued", downloaded: 0, speed: null, eta: null, error: null });
     try {
-      const done = await invoke<{ path: string }>("download", {
-        id: r.id,
-        resolution: resolution(),
-        editor: editor(),
-        hdr: false,
-      });
-      setSaved(done.path);
+      const done = await api.download(key, job.id, job.choice.resolution);
+      setJobs((j) => j.key === key, { state: "done", path: done.path, speed: null, eta: null });
     } catch (e) {
-      fail(e);
+      const err = asYtError(e);
+      if (err.kind === "cancelled") setJobs((j) => j.key === key, { state: "cancelled" });
+      else
+        setJobs((j) => j.key === key, {
+          state: "failed",
+          error:
+            err.kind === "sign_in_required"
+              ? "YouTube asked for sign-in. Sign in, then try again."
+              : err.message,
+        });
     }
-    setDownloading(false);
+  }
+
+  const removeJob = (key: string) => setJobs((list) => list.filter((j) => j.key !== key));
+
+  async function pasteFromClipboard() {
+    try {
+      useLink((await readText()).trim());
+    } catch {
+      /* nothing to paste */
+    }
+    field.focus();
   }
 
   const percent = (done: number, total: number | null) =>
-    total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    total ? Math.min(100, (done / total) * 100) : 0;
 
   return (
     <main class="shell">
-      <header>
-        <span class="tag">Engine check</span>
-        <span class="spacer" />
+      <header class="top">
+        <h1>{appName()}</h1>
         <Show
           when={signedIn()}
-          fallback={<button onClick={() => invoke("sign_in")}>Sign in to YouTube</button>}
+          fallback={
+            <button class="ghost" onClick={() => api.signIn()}>
+              Sign in
+            </button>
+          }
         >
-          <span class="muted">Signed in</span>
-          <button onClick={() => invoke("sign_out")}>Sign out</button>
+          <span class="account">
+            <span class="dot" /> Signed in
+            <button class="ghost" onClick={() => api.signOut()}>
+              Sign out
+            </button>
+          </span>
         </Show>
       </header>
 
-      <Show when={setup()}>
-        {(s) => (
-          <section class="card">
-            <div>
-              Setting up… {s().tool} ({mb(s().received)} of {mb(s().total)})
-            </div>
-            <progress max="100" value={percent(s().received, s().total)} />
-          </section>
+      <div class="linkbox" classList={{ invalid: !!linkProblem() }}>
+        <Icon name="link" />
+        <input
+          ref={field}
+          type="text"
+          autofocus
+          spellcheck={false}
+          placeholder="Paste a YouTube link"
+          value={link()}
+          onInput={(e) => useLink(e.currentTarget.value)}
+        />
+        <Show
+          when={link()}
+          fallback={
+            <button class="inline" onClick={pasteFromClipboard}>
+              Paste
+            </button>
+          }
+        >
+          <button class="icon" title="Clear" onClick={() => (useLink(""), field.focus())}>
+            <Icon name="close" />
+          </button>
+        </Show>
+      </div>
+
+      <Show when={linkProblem()}>
+        <p class="hint problem">{linkProblem()}</p>
+      </Show>
+
+      <Show when={offer()}>
+        {(text) => (
+          <button class="offer" onClick={() => useLink(text())}>
+            <Icon name="clipboard" />
+            <span>Use the link on your clipboard</span>
+            <span class="offer-link">{text().replace(/^https?:\/\/(www\.)?/, "")}</span>
+          </button>
         )}
       </Show>
 
-      <form
-        class="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          analyze();
-        }}
-      >
-        <input
-          type="text"
-          placeholder="Paste a YouTube link"
-          value={url()}
-          onInput={(e) => setUrl(e.currentTarget.value)}
-          spellcheck={false}
-        />
-        <label class="check">
-          <input type="checkbox" checked={editor()} onChange={(e) => setEditor(e.currentTarget.checked)} />
-          Editor-friendly
-        </label>
-        <button class="primary" type="submit" disabled={!ready() || busy()}>
-          {busy() ? "Analysing…" : "Analyse"}
-        </button>
-      </form>
-
-      <Show when={needSignIn()}>
-        <section class="card notice">
-          <div>YouTube wants you to sign in before it will show this video.</div>
-          <button class="primary" onClick={() => invoke("sign_in")}>
-            Sign in to YouTube
-          </button>
+      <Show when={setup() || setupError()}>
+        <section class="card setup">
+          <Show
+            when={!setupError()}
+            fallback={
+              <>
+                <div>
+                  <strong>Setting up did not finish.</strong>
+                  <p class="muted">{setupError()}</p>
+                </div>
+                <button class="primary" onClick={prepare}>
+                  Try again
+                </button>
+              </>
+            }
+          >
+            <div class="grow">
+              <strong>Setting up…</strong>
+              <p class="muted">
+                Downloading {TOOL_NAMES[setup()!.tool] ?? setup()!.tool} · {formatSize(setup()!.received)}
+                {setup()!.total ? ` of ${formatSize(setup()!.total)}` : ""}
+              </p>
+              <div class="bar">
+                <div style={{ width: `${percent(setup()!.received, setup()!.total)}%` }} />
+              </div>
+            </div>
+          </Show>
         </section>
       </Show>
 
-      <Show when={error()}>
-        <section class="card error">{error()}</section>
-      </Show>
-
-      <Show when={result()}>
-        {(r) => (
-          <section class="card result">
-            <div class="title">{r().title}</div>
-            <div class="muted">analysed in {(r().elapsed_ms / 1000).toFixed(1)} s</div>
-            <div class="row gap-top">
-              <select
-                value={resolution() ?? ""}
-                onChange={(e) => setResolution(Number(e.currentTarget.value))}
-              >
-                <For each={r().choices}>{(c) => <option value={c.resolution}>{c.resolution}p</option>}</For>
-              </select>
-              <button class="primary" onClick={download} disabled={downloading()}>
-                {downloading() ? "Downloading…" : "Download"}
-              </button>
+      <Show when={preview()}>
+        {(p) => (
+          <section class="card preview">
+            <img class="thumb" src={thumbnail(p().id)} alt="" />
+            <div class="info">
+              <div class="title" classList={{ skeleton: !p().title }}>
+                {p().title || " "}
+              </div>
+              <div class="muted">
+                {[p().channel, formatClock(p().analysis?.duration)].filter(Boolean).join(" · ") || " "}
+              </div>
+              <div class="actions">
+                <Switch>
+                  <Match when={p().needsSignIn}>
+                    <span class="grow">YouTube wants you to sign in before it will show this video.</span>
+                    <button class="primary" onClick={() => api.signIn()}>
+                      Sign in to YouTube
+                    </button>
+                  </Match>
+                  <Match when={p().error}>
+                    <span class="grow problem">{p().error}</span>
+                    <button onClick={() => analyse(p().url)}>Try again</button>
+                  </Match>
+                  <Match when={p().analysis}>
+                    <select
+                      class="quality"
+                      value={resolution() ?? ""}
+                      onChange={(e) => setResolution(Number(e.currentTarget.value))}
+                    >
+                      <For each={p().analysis!.choices}>
+                        {(c) => <option value={c.resolution}>{c.resolution}p</option>}
+                      </For>
+                    </select>
+                    <span class="muted grow">{chosen() ? describe(chosen()!) : ""}</span>
+                    <button class="primary" onClick={startDownload}>
+                      <Icon name="download" /> Download
+                    </button>
+                  </Match>
+                  <Match when={true}>
+                    <span class="spinner" />
+                    <span class="muted grow">
+                      {ready() ? "Finding the available qualities…" : "Waiting for setup to finish…"}
+                    </span>
+                  </Match>
+                </Switch>
+              </div>
             </div>
-            <Show when={progress()}>
-              {(p) => (
-                <div class="gap-top">
-                  <div class="muted">
-                    {p().stage === "merging" ? "Merging…" : "Downloading…"} {mb(p().downloaded)} of{" "}
-                    {mb(p().total)}
-                    {p().speed ? ` · ${mb(p().speed)}/s` : ""}
-                  </div>
-                  <progress max="100" value={percent(p().downloaded, p().total)} />
-                </div>
-              )}
-            </Show>
-            <Show when={saved()}>
-              <div class="gap-top">Saved: {saved()}</div>
-            </Show>
-            <table>
-              <thead>
-                <tr>
-                  <th>resolution</th>
-                  <th>fps</th>
-                  <th>video</th>
-                  <th>audio</th>
-                  <th>file</th>
-                  <th>size</th>
-                  <th>convert</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={r().choices}>
-                  {(c) => (
-                    <tr>
-                      <td>{c.resolution}p</td>
-                      <td>{c.fps}</td>
-                      <td>
-                        {c.vcodec} ({c.video_id}){c.hdr ? " HDR" : ""}
-                      </td>
-                      <td>
-                        {c.acodec} ({c.audio_id})
-                      </td>
-                      <td>{c.container}</td>
-                      <td>{mb(c.size)}</td>
-                      <td>{c.needs_conversion ? "yes" : ""}</td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
           </section>
         )}
       </Show>
+
+      <section class="queue">
+        <Show
+          when={jobs.length}
+          fallback={
+            <Show when={!preview() && !setup() && !setupError()}>
+              <p class="empty">Your downloads will appear here.</p>
+            </Show>
+          }
+        >
+          <For each={jobs}>
+            {(job) => {
+              const active = () => job.state === "queued" || job.state === "downloading" || job.state === "merging";
+              return (
+                <article class="job" classList={{ [job.state]: true }}>
+                  <img class="thumb small" src={thumbnail(job.id)} alt="" />
+                  <div class="info">
+                    <div class="title">{job.title}</div>
+                    <div class="muted status">
+                      <span class="chip">{job.choice.resolution}p</span>
+                      <Switch>
+                        <Match when={job.state === "queued"}>Waiting for a free slot…</Match>
+                        <Match when={job.state === "downloading"}>
+                          {formatSize(job.downloaded)} of {formatSize(job.choice.size)}
+                          {job.speed ? ` · ${formatSize(job.speed)}/s` : ""}
+                          {job.eta ? ` · ${formatClock(job.eta)} left` : ""}
+                        </Match>
+                        <Match when={job.state === "merging"}>Finishing…</Match>
+                        <Match when={job.state === "done"}>Done · {describe(job.choice)}</Match>
+                        <Match when={job.state === "cancelled"}>Cancelled</Match>
+                        <Match when={job.state === "failed"}>
+                          <span class="problem">{job.error}</span>
+                        </Match>
+                      </Switch>
+                    </div>
+                    <Show when={active()}>
+                      <div class="bar" classList={{ busy: job.state !== "downloading" }}>
+                        <div style={{ width: `${percent(job.downloaded, job.choice.size)}%` }} />
+                      </div>
+                    </Show>
+                  </div>
+                  <div class="buttons">
+                    <Switch>
+                      <Match when={active()}>
+                        <button class="icon" title="Cancel" onClick={() => api.cancel(job.key)}>
+                          <Icon name="close" />
+                        </button>
+                      </Match>
+                      <Match when={job.state === "done"}>
+                        <button class="icon" title="Play" onClick={() => api.openFile(job.path!)}>
+                          <Icon name="play" />
+                        </button>
+                        <button class="icon" title="Show in folder" onClick={() => api.showFile(job.path!)}>
+                          <Icon name="folder" />
+                        </button>
+                        <button class="icon" title="Remove from list" onClick={() => removeJob(job.key)}>
+                          <Icon name="close" />
+                        </button>
+                      </Match>
+                      <Match when={true}>
+                        <button class="icon" title="Try again" onClick={() => run(job.key)}>
+                          <Icon name="retry" />
+                        </button>
+                        <button class="icon" title="Remove from list" onClick={() => removeJob(job.key)}>
+                          <Icon name="close" />
+                        </button>
+                      </Match>
+                    </Switch>
+                  </div>
+                </article>
+              );
+            }}
+          </For>
+        </Show>
+      </section>
     </main>
   );
 }

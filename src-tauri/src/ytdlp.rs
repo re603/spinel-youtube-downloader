@@ -18,6 +18,8 @@ static RUN_ID: AtomicU64 = AtomicU64::new(0);
 pub enum YtError {
     /// YouTube wants a signed-in session (bot check, age limit, private, members-only).
     SignInRequired,
+    /// The user cancelled the download.
+    Cancelled,
     Other { message: String },
 }
 
@@ -155,11 +157,30 @@ pub struct DownloadJob<'a> {
 
 const PROGRESS_TEMPLATE: &str = "download:PROG|%(progress.status)s|%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.speed)s|%(progress.eta)s";
 
+/// Stops yt-dlp together with the processes it started. The official
+/// yt-dlp.exe is a launcher that runs the real program as a child process,
+/// so killing only the launcher would leave the download running.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 /// Downloads the chosen streams and merges them without re-encoding.
 /// Returns the path of the finished file.
 pub async fn download(
     app: &AppHandle,
     job: DownloadJob<'_>,
+    cancel: std::sync::Arc<tokio::sync::Notify>,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<PathBuf, YtError> {
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -210,7 +231,17 @@ pub async fn download(
     let mut done_path = None;
     let mut other_output = String::new();
     let mut per_stream: Vec<(String, u64)> = Vec::new();
-    while let Some(line) = rx.recv().await {
+    loop {
+        let line = tokio::select! {
+            line = rx.recv() => match line {
+                Some(line) => line,
+                None => break,
+            },
+            _ = cancel.notified() => {
+                kill_tree(&mut child).await;
+                return Err(YtError::Cancelled);
+            }
+        };
         let mut parts = line.split('|');
         match parts.next() {
             Some("PROG") => {
