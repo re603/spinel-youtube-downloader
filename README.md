@@ -1,4 +1,4 @@
-# Spinel YouTube Downloader
+# Spinel - YouTube Downloader
 
 A small, fast Windows app for downloading YouTube videos, playlists, audio and thumbnails.
 Paste a link, pick a quality, download.
